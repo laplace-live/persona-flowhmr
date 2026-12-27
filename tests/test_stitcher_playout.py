@@ -116,7 +116,7 @@ class _FakeStage:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.models: dict[str, str] = {}
-        self.primary, self.now, self.lookups = "", 100.0, 0
+        self.primary, self.now, self.lookups, self.stuck = "", 100.0, 0, False
         self._driven: set[str | None] = set()
         self._client = PersonaPluginClient()
         self._client._connected.set()
@@ -126,6 +126,8 @@ class _FakeStage:
     async def _answer(self, method: str, params: dict | None = None) -> dict:
         if method == "instance.list":
             self.lookups += 1
+            while self.stuck:
+                await asyncio.sleep(0)
             return {"instances": [{"instanceId": i, "kind": "model", "format": f} for i, f in self.models.items()]}
         if method == "instance.get":
             return {"runtime": {"instanceId": self.primary}}
@@ -162,6 +164,49 @@ def test_values_reach_the_live2d_model_that_is_on_stage_now(monkeypatch, models,
     stage.models = {}
     assert asyncio.run(stage.drive()) == set()
     assert stage.lookups == 6
+
+
+def test_stage_is_not_asked_again_before_it_has_answered(monkeypatch) -> None:
+    stage = _FakeStage(monkeypatch)
+    stage.models, stage.stuck = {"cat": "live2d"}, True
+    assert asyncio.run(stage.drive()) == set()
+    assert stage.lookups == 1
+    stage.stuck = False
+    assert asyncio.run(stage.drive()) == {"cat"}
+
+
+def test_reconnecting_client_looks_for_the_live2d_model_anew(monkeypatch) -> None:
+    """Persona restarts with another model, as soon as the first one got something."""
+    monkeypatch.setattr(persona_api, "time", Mock(monotonic=lambda: 100.0))  # The next look around is never due.
+    models = iter(["cat", "dog"])
+    driven: list[tuple[str, str]] = []
+
+    async def persona(ws) -> None:
+        model = next(models)
+        await ws.send(json.dumps({"kind": "hello", "protocol": 4, "app": {"name": "LAPLACE Persona", "capabilities": []}}))
+        async for raw in ws:
+            request, result = json.loads(raw), {}
+            if request["method"] == "instance.list":
+                result = {"instances": [{"instanceId": model, "kind": "model", "format": "live2d"}]}
+            elif request["method"] == "param.inject":
+                driven.extend((model, entry["instanceId"]) for entry in request["params"]["entries"])
+                if model == "cat":
+                    return
+            await ws.send(json.dumps({"kind": "response", "id": request["id"], "result": result}))
+
+    async def play() -> None:
+        async with websockets.serve(persona, "127.0.0.1", 0) as server:
+            client = PersonaPluginClient(url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            client._loop = asyncio.get_running_loop()
+            connection = asyncio.create_task(client._connection_supervisor())
+            async with asyncio.timeout(5):
+                while not driven or driven[-1][0] != "dog":
+                    client.inject_params_fire_and_forget([{"type": "input", "id": "MouthOpen", "value": 0.5}])
+                    await asyncio.sleep(0.005)
+            connection.cancel()
+
+    asyncio.run(play())
+    assert set(driven) == {("cat", "cat"), ("dog", "dog")}
 
 
 def test_persona_plugin_api_client_wire_contract(tmp_path) -> None:

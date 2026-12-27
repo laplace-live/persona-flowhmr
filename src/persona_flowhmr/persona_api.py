@@ -85,7 +85,7 @@ class PersonaPluginClient:
         self._pending_camera_pose: tuple[CameraPoseFrame, bool] | None = None
         self._last_sent_vrm_camera: dict[str, Any] | None = None
         self._live2d_instance_id: str | None = None
-        self._last_live2d_lookup_mono: float = float("-inf")
+        self._next_live2d_lookup_mono: float = float("-inf")
         self.last_error: str = ""
 
     @property
@@ -151,6 +151,8 @@ class PersonaPluginClient:
                 ) as ws:
                     self._ws = ws
                     self._last_sent_vrm_camera = None
+                    self._live2d_instance_id = None
+                    self._next_live2d_lookup_mono = float("-inf")
                     with self._placement_lock:
                         self._placement_gen += 1
                         self.bound_vrm_placement = None
@@ -492,6 +494,8 @@ class PersonaPluginClient:
             self._live2d_instance_id = found[0] if found else None
         except Exception as exc:
             self.last_error = str(exc)
+        finally:
+            self._next_live2d_lookup_mono = time.monotonic() + 1.0
 
     def inject_params_fire_and_forget(self, entries: list[dict[str, Any]]) -> None:
         """Asynchronously inject `InjectEntry[]` (`param.inject`) into the Live2D model on stage, if there is one.
@@ -501,9 +505,8 @@ class PersonaPluginClient:
         """
         if not self.is_connected or self._loop is None or not entries:
             return
-        now = time.monotonic()
-        if now - self._last_live2d_lookup_mono >= 1.0:
-            self._last_live2d_lookup_mono = now
+        if time.monotonic() >= self._next_live2d_lookup_mono:
+            self._next_live2d_lookup_mono = float("inf")  # One at a time, also while Persona is slow to answer.
             asyncio.run_coroutine_threadsafe(self._find_live2d_model(), self._loop)
         instance_id = self._live2d_instance_id
         if instance_id is None:
