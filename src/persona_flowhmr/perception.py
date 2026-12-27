@@ -17,14 +17,14 @@ from torchvision.ops import nms
 
 from .camera_tracker import extract_mhr_body14_cam, pinhole_camera_fallback
 from .config import MODEL_FPS, SAM_TOKEN_DIM, ResolvedHandMode
-from .cuda_graph import GraphedStage, compiled
+from .cuda_graph import GraphedStage
 from .paths import (
     SAM3D_CKPT_PATH,
     SAM3D_MHR_PATH,
     YOLOX_CKPT_PATH,
     bootstrap_runtime,
 )
-from .sam_lite import CROP_SIZE, GEOMETRY_COLUMNS, SamLite
+from .sam_lite import CROP_SIZE, SamLite
 
 
 class Sam3DCheckpointMissingError(FileNotFoundError):
@@ -59,9 +59,16 @@ def _empty_tokens() -> torch.Tensor:
     return torch.empty((0, SAM_TOKEN_DIM), dtype=torch.float32)
 
 
-def _center_box(height: int, width: int) -> np.ndarray:
-    """`(1, 4)` centered person-sized box used for warmup / neutral-pose passes."""
-    return np.array([[width * 0.25, height * 0.1, width * 0.75, height * 0.9]], dtype=np.float32)
+def _fill_between(rows: np.ndarray, picked: Sequence[int], n: int) -> np.ndarray:
+    """Values `(..., len(picked), D)` of the `picked` frames -> `(..., n, D)` for all frames, linear in between.
+
+    In NumPy, because PyTorch would wake a thread per CPU core for this, and each of them then spins for 200 ms.
+    """
+    at = np.interp(np.arange(n), picked, np.arange(len(picked)))
+    before = at.astype(int)
+    after = np.minimum(before + 1, len(picked) - 1)
+    weight = (at - before).astype(np.float32)[:, None]
+    return rows[..., before, :] * (1 - weight) + rows[..., after, :] * weight
 
 
 def _best_box_index(dets: sv.Detections) -> int:
@@ -70,39 +77,49 @@ def _best_box_index(dets: sv.Detections) -> int:
     return int(np.argmax(dets.box_area * conf))
 
 
-def _install_local_dinov3_hub_hook() -> None:
-    """Redirect `torch.hub.load('facebookresearch/dinov3', ...)` to vendored `dinov3` offline."""
-    bootstrap_runtime()
-    orig_load = torch.hub.load
-    if getattr(orig_load, "_persona_flowhmr_patched", False):
-        return
-
-    def _patched_hub_load(repo_or_dir, model, *args, **kwargs):
-        if isinstance(repo_or_dir, str) and "dinov3" in repo_or_dir:
-            from dinov3.hub import backbones as dinov3_backbones
-
-            builder = getattr(dinov3_backbones, model)
-            filtered_kw = {
-                k: v
-                for k, v in kwargs.items()
-                if k not in ("source", "trust_repo", "force_reload", "skip_validation", "verbose")
-            }
-            return builder(*args, **filtered_kw)
-        return orig_load(repo_or_dir, model, *args, **kwargs)
-
-    _patched_hub_load._persona_flowhmr_patched = True  # type: ignore[attr-defined]
-    torch.hub.load = _patched_hub_load
-
-
 @contextmanager
-def _torchscript_on_cpu() -> Iterator[None]:
-    """SAM 3D Body puts two 633 MiB copies of its body rig on the GPU as it loads; `SamLite` keeps 20 MiB of them."""
-    load = torch.jit.load
-    torch.jit.load = lambda path, map_location=None: load(path, map_location="cpu")
+def _local_dinov3() -> Iterator[None]:
+    """SAM 3D Body gets its backbone's code from GitHub; hand it the vendored copy, so that loading works offline."""
+    from dinov3.hub import backbones
+
+    load = torch.hub.load
+    torch.hub.load = lambda _repo, model, source=None, **kwargs: getattr(backbones, model)(**kwargs)
     try:
         yield
     finally:
-        torch.jit.load = load
+        torch.hub.load = load
+
+
+def load_sam_network(ckpt_path: str | Path = SAM3D_CKPT_PATH, mhr_path: str | Path = SAM3D_MHR_PATH) -> tuple[Any, Any]:
+    """The vendored `SAM3DBody` with the released weights, on the CPU, and its configuration."""
+    bootstrap_runtime()
+    ckpt, mhr = Path(ckpt_path), Path(mhr_path)
+    if not (ckpt.is_file() and mhr.is_file()):
+        raise Sam3DCheckpointMissingError(
+            f"SAM 3D Body checkpoints not found at {ckpt.parent}. "
+            "Run `persona-flowhmr setup` to download from ModelScope (`facebook/sam-3d-body-dinov3`)."
+        )
+    from sam_3d_body import load_sam_3d_body
+
+    with _local_dinov3():
+        return load_sam_3d_body(checkpoint_path=str(ckpt), mhr_path=str(mhr), device="cpu")
+
+
+def load_yolox(ckpt_path: str | Path = YOLOX_CKPT_PATH) -> torch.nn.Module:
+    """YOLOX-L with the released weights, on the CPU, leaving the decoding of boxes to `BatchedYoloxTracker`."""
+    bootstrap_runtime()
+    ckpt = Path(ckpt_path)
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"YOLOX-L checkpoint missing: {ckpt}")
+    from yolox.exp import get_exp
+    from yolox.utils import fuse_model
+
+    model = get_exp(exp_name="yolox-l").get_model()
+    state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+    model.load_state_dict(state["model"])
+    model.head.decode_in_inference = False  # `_detect` decodes in float32, because half precision rounds box edges.
+    # Layers fused with gradients on would keep 468 MiB of intermediate results alive.
+    return fuse_model(model.eval().requires_grad_(False))
 
 
 class BatchedYoloxTracker:
@@ -119,26 +136,13 @@ class BatchedYoloxTracker:
         ema_alpha: float = 0.65,
         use_compile: bool = True,
     ) -> None:
-        bootstrap_runtime()
-        ckpt = Path(ckpt_path)
-        if not ckpt.is_file():
-            raise FileNotFoundError(f"YOLOX-L checkpoint missing: {ckpt}")
-
-        from yolox.exp import get_exp
-        from yolox.utils import fuse_model
-
         self.device = torch.device(device)
         self.bbox_thr = float(bbox_thr)
         self.nms_thr = float(nms_thr)
         self.ema_alpha = float(ema_alpha)
 
-        model = get_exp(exp_name="yolox-l").get_model()
-        state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-        model.load_state_dict(state["model"])
-        model.eval()
-        model.head.decode_in_inference = False  # `_detect` decodes in float32, because half precision rounds box edges.
         self._dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self.model = fuse_model(model).to(self.device, self._dtype, memory_format=torch.channels_last)
+        self.model = load_yolox(ckpt_path).to(self.device, self._dtype, memory_format=torch.channels_last)
         self._use_compile = bool(use_compile and self.device.type == "cuda")
 
         self.configure(test_size=test_size, yolo_stride=yolo_stride)
@@ -164,28 +168,24 @@ class BatchedYoloxTracker:
         self._smoothed_bbox: np.ndarray | None = None
         self._missed_frames = 0
 
-    @torch.no_grad()
     def warmup(self, num_frames: int) -> None:
         """Record the GPU work for batches of `num_frames` stream frames."""
         if self._use_compile:
             self._batch_size = len(self._frames_to_detect(num_frames))
             self._run_detector(torch.zeros((self._batch_size, *self.test_size, 3), dtype=torch.uint8))
-            torch.cuda.synchronize(self.device)
 
     def _detect(self, images: torch.Tensor) -> torch.Tensor:
-        """`(B, H, W, 3)` uint8 RGB -> every anchor's `(x1, y1, x2, y2, objectness, class score, class)` in float32."""
+        """`(B, H, W, 3)` uint8 RGB -> every anchor's `(x1, y1, x2, y2, score, class)` in float32."""
         bgr = images.flip(-1).permute(0, 3, 1, 2)
         pixels = bgr.to(self._dtype, memory_format=torch.channels_last)
         raw = self.model(pixels).float()
         cell, stride = self._cells.split((2, 1), dim=-1)
         center, half = (raw[..., :2] + cell) * stride, raw[..., 2:4].exp() * stride / 2
         score, label = raw[..., 5:].max(dim=-1, keepdim=True)
-        return torch.cat((center - half, center + half, raw[..., 4:5], score, label.float()), dim=-1)
+        return torch.cat((center - half, center + half, raw[..., 4:5] * score, label.float()), dim=-1)
 
     def _frames_to_detect(self, n: int, reset_flags: Sequence[bool] | None = None) -> list[int]:
         """Every `yolo_stride`-th frame, the last one, and both sides of each cut; the rest get interpolated boxes."""
-        if self.yolo_stride == 1 or n < 2:
-            return list(range(n))
         picked = {*range(0, n, self.yolo_stride), n - 1}
         for i, is_reset in enumerate(reset_flags or ()):
             if is_reset:
@@ -217,45 +217,31 @@ class BatchedYoloxTracker:
             canvas = np.full((size, *self.test_size, 3), 114, dtype=np.uint8)  # YOLOX pads with gray
             for image, idx in zip(canvas, det_indices[start : start + size]):
                 cv2.resize(rgb_frames[idx], (new_w, new_h), dst=image[:new_h, :new_w])
-            dets.extend(self._run_detector(torch.from_numpy(canvas)).cpu())
+            dets.extend(self._run_detector(torch.from_numpy(canvas)))
 
         full_box = np.array([0.0, 0.0, float(w), float(h)], dtype=np.float32)
-        key_boxes: dict[int, np.ndarray] = {}
+        key_boxes = []
         for idx, det in zip(det_indices, dets):
             if reset_flags is not None and reset_flags[idx]:
                 self.reset_tracker()
-            key_boxes[idx] = self._step_single_frame(det, ratio, w, h, full_box)
-
-        out_boxes = np.empty((n, 4), dtype=np.float32)
-        seg = 0
-        for i in range(n):
-            if i in key_boxes:
-                out_boxes[i] = key_boxes[i]
-                continue
-            while seg + 1 < len(det_indices) - 1 and i > det_indices[seg + 1]:
-                seg += 1
-            i0, i1 = det_indices[seg], det_indices[seg + 1]
-            alpha = float(i - i0) / float(max(1, i1 - i0))
-            out_boxes[i] = (1.0 - alpha) * key_boxes[i0] + alpha * key_boxes[i1]
-
-        return out_boxes
+            key_boxes.append(self._step_single_frame(det, ratio, w, h, full_box))
+        return _fill_between(np.stack(key_boxes), det_indices, n)
 
     def _select_person(self, det: torch.Tensor, ratio: float, width: int, height: int) -> np.ndarray | None:
         """Pick the locked ByteTrack person (else the largest confident one) from one frame's `_detect` rows."""
-        det = det[det[:, 4] * det[:, 5] >= self.bbox_thr]
-        det_np = det[nms(det[:, :4], det[:, 4] * det[:, 5], self.nms_thr)].numpy()
-        det_np = det_np[det_np[:, 6] == 0]
+        det = det[det[:, 4] >= self.bbox_thr]
+        det_np = det[nms(det[:, :4], det[:, 4], self.nms_thr)].numpy()
+        det_np = det_np[det_np[:, 5] == 0]
         if len(det_np) == 0:
             return None
 
         xyxy = det_np[:, :4] / ratio
         xyxy[:, [0, 2]] = np.clip(xyxy[:, [0, 2]], 0.0, float(width))
         xyxy[:, [1, 3]] = np.clip(xyxy[:, [1, 3]], 0.0, float(height))
-        scores = (det_np[:, 4] * det_np[:, 5]).astype(np.float32)
         detections = sv.Detections(
             xyxy=xyxy.astype(np.float32),
-            confidence=scores,
-            class_id=np.zeros(len(scores), dtype=np.int32),
+            confidence=det_np[:, 4],
+            class_id=np.zeros(len(det_np), dtype=np.int32),
         )
         tracked = self._tracker.update_with_detections(detections)
         if len(tracked) == 0 or tracked.tracker_id is None:
@@ -297,9 +283,6 @@ class BatchedYoloxTracker:
 class Sam3DStreamExtractor:
     """Compiled SAM 3D Body Lite feature extractor producing `(N, SAM_TOKEN_DIM)` tokens."""
 
-    # Hand decoder runs on every `hand_stride`-th frame of a chunk (`fast` mode widens it to the chunk).
-    hand_stride = 2
-
     def __init__(
         self,
         ckpt_path: str | Path = SAM3D_CKPT_PATH,
@@ -311,34 +294,27 @@ class Sam3DStreamExtractor:
         body_decoder_layers: int = 3,
         hand_decoder_layers: int = 2,
     ) -> None:
-        bootstrap_runtime()
-        _install_local_dinov3_hub_hook()
-
-        ckpt = Path(ckpt_path)
-        mhr = Path(mhr_path)
-        if not (ckpt.is_file() and mhr.is_file()):
-            raise Sam3DCheckpointMissingError(
-                f"SAM 3D Body checkpoints not found at {ckpt.parent}. "
-                "Run `persona-flowhmr setup` to download from ModelScope (`facebook/sam-3d-body-dinov3`)."
-            )
-
-        from sam_3d_body import load_sam_3d_body
-        from sam_3d_body.data.transforms import GetBBoxCenterScale, TopdownAffine
-
         self.device = torch.device(device)
-        self._use_compile = bool(use_compile and self.device.type == "cuda")
-        with _torchscript_on_cpu():
-            sam_model, sam_cfg = load_sam_3d_body(checkpoint_path=str(ckpt), mhr_path=str(mhr), device="cpu")
+        model, _cfg = load_sam_network(ckpt_path, mhr_path)
         dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self._sam = SamLite(sam_model, backbone_dtype=dtype).to(self.device).eval()
-        self._backbone = compiled(self._sam.backbone) if self._use_compile else self._sam.backbone
+        self._sam = SamLite(model, backbone_dtype=dtype).to(self.device).eval()
+
+        from sam_3d_body.data.transforms import Compose, GetBBoxCenterScale, TopdownAffine
 
         # The network sees a square crop around the person box, padded 25%; hand boxes are cropped tighter.
-        to_square = TopdownAffine(input_size=sam_cfg.MODEL.IMAGE_SIZE, use_udp=False)
-        self._body_crop = (GetBBoxCenterScale(), to_square)
-        self._hand_crop = (GetBBoxCenterScale(padding=0.9), to_square)
+        to_square = TopdownAffine(input_size=CROP_SIZE, use_udp=False)
+        self._body_crop = Compose([GetBBoxCenterScale(), to_square])
+        self._hand_crop = Compose([GetBBoxCenterScale(padding=0.9), to_square])
 
-        self._neutral_hand_tokens: torch.Tensor | None = None
+        # Hand tokens for body-only tracking: what the hand decoder sees in a flat gray frame. This single pass is
+        # not worth compiling and recording.
+        self._use_compile = False
+        self.configure(chunk_size=1, hand_mode="full", body_decoder_layers=2, hand_decoder_layers=2)
+        self._neutral_hand_tokens = self._extract_gray(1)[:, 1024:]
+
+        self._use_compile = bool(use_compile and self.device.type == "cuda")
+        if self._use_compile:
+            self._sam.enable_compile()
         self.configure(
             chunk_size=chunk_size,
             hand_mode=hand_mode,
@@ -354,125 +330,74 @@ class Sam3DStreamExtractor:
         body_decoder_layers: int,
         hand_decoder_layers: int,
     ) -> None:
-        settings = (
-            max(1, int(chunk_size)),
-            hand_mode,
-            max(1, int(body_decoder_layers)),
-            max(1, int(hand_decoder_layers)),
-        )
+        settings = (chunk_size, hand_mode, body_decoder_layers, hand_decoder_layers, self._use_compile)
         if settings == getattr(self, "_settings", None):
             return
         self._settings = settings
-        self.chunk_size, self.hand_mode, self.body_decoder_layers, self.hand_decoder_layers = settings
-        self._warm = False
-        run_body = partial(
-            self._sam.run_body,
-            backbone=self._backbone,
-            num_layers=self.body_decoder_layers,
-            find_hands=hand_mode != "off",
-        )
-        run_hands = partial(self._sam.run_hands, backbone=self._backbone, num_layers=self.hand_decoder_layers)
+        self.chunk_size, self.hand_mode = chunk_size, hand_mode
+        run_body = partial(self._sam.run_body, num_layers=body_decoder_layers, find_hands=hand_mode != "off")
+        run_hands = partial(self._sam.run_hands, num_layers=hand_decoder_layers)
         self._run_body = GraphedStage(run_body, self.device, enabled=self._use_compile)
         self._run_hands = GraphedStage(run_hands, self.device, enabled=self._use_compile)
 
-    @torch.no_grad()
-    def _ensure_neutral_hand_tokens(self) -> torch.Tensor:
-        """Hand tokens for body-only tracking: what the hand decoder sees in a flat gray frame."""
-        if self._neutral_hand_tokens is None:
-            h, w = 720, 1280
-            # Not worth compiling for a single pass.
-            body = partial(self._sam.run_body, backbone=self._sam.backbone, num_layers=2, find_hands=True)
-            hands = partial(self._sam.run_hands, backbone=self._sam.backbone, num_layers=2)
-            tokens, _, _ = self._extract(
-                [np.full((h, w, 3), 128, dtype=np.uint8)],
-                _center_box(h, w),
-                default_camera_intrinsics(h, w)[None],
-                run_body=GraphedStage(body, self.device, enabled=False),
-                run_hands=GraphedStage(hands, self.device, enabled=False),
-            )
-            self._neutral_hand_tokens = tokens[:, 1024:]
-        return self._neutral_hand_tokens
-
-    @torch.no_grad()
-    def warmup(self, hw: tuple[int, int] = (720, 1280)) -> None:
+    def warmup(self) -> None:
         """Compile the backbone and record the GPU work for the configured chunk size."""
-        if self.hand_mode == "off":
-            self._ensure_neutral_hand_tokens()
-        if self._warm:
-            return
-        h, w = hw
-        n = self.chunk_size
-        self.extract_chunk(
-            [np.zeros((h, w, 3), dtype=np.uint8)] * n,
-            np.repeat(_center_box(h, w), n, axis=0),
-            np.repeat(default_camera_intrinsics(h, w)[None], n, axis=0),
+        self._extract_gray(self.chunk_size)
+
+    def _extract_gray(self, n: int) -> torch.Tensor:
+        """Tokens of `n` flat gray frames, with a person-sized box in the middle."""
+        h, w = 720, 1280
+        box = np.array([w * 0.25, h * 0.1, w * 0.75, h * 0.9], dtype=np.float32)
+        return self.extract_chunk(
+            [np.full((h, w, 3), 128, dtype=np.uint8)] * n,
+            np.tile(box, (n, 1)),
+            np.tile(default_camera_intrinsics(h, w), (n, 1, 1)),
         )
-        self._warm = True
 
     def _crop(
-        self, frames: Sequence[np.ndarray], boxes: np.ndarray, cameras_k: np.ndarray, transforms: Sequence[Any]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Square uint8 crops and their `GEOMETRY_COLUMNS` geometry."""
+        self, frames: Sequence[np.ndarray], boxes: np.ndarray, cameras_k: np.ndarray, transform: Any
+    ) -> tuple[torch.Tensor, ...]:
+        """What `SamLite` takes: square uint8 crops, transforms from frame to crop, intrinsics, center-size boxes."""
         boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
         if not np.isfinite(boxes).all() or np.any(boxes[:, 2:] <= boxes[:, :2]):
             raise ValueError("Person boxes must be finite and have a positive size")
-        crops = np.empty((len(frames), CROP_SIZE, CROP_SIZE, 3), dtype=np.uint8)
-        geometry = np.empty((len(frames), sum(GEOMETRY_COLUMNS)), dtype=np.float32)
-        for i, (frame, box, k) in enumerate(zip(frames, boxes, cameras_k)):
-            item: dict[str, Any] = {"bbox": box.copy(), "bbox_format": "xyxy"}
-            for transform in transforms:
-                item = transform(item)
-            to_crop = item["affine_trans"]
-            cv2.warpAffine(frame, to_crop, (CROP_SIZE, CROP_SIZE), dst=crops[i], flags=cv2.INTER_LINEAR)
-            geometry[i] = (
-                to_crop[0, 0], to_crop[1, 1], to_crop[0, 2], to_crop[1, 2],
-                k[0, 0], k[1, 1], k[0, 2], k[1, 2], *item["bbox_center"], item["bbox_scale"][0],
-            )  # fmt: skip
-        return crops, geometry
+        items = [transform({"img": frame, "bbox": box, "bbox_format": "xyxy"}) for frame, box in zip(frames, boxes)]
+        crops = np.stack([item["img"] for item in items])
+        to_crop = np.array([item["affine_trans"] for item in items], dtype=np.float32)
+        placed = np.array([(*item["bbox_center"], item["bbox_scale"][0]) for item in items], dtype=np.float32)
+        return tuple(map(torch.from_numpy, (crops, to_crop, np.asarray(cameras_k, dtype=np.float32), placed)))
 
     def _extract(
-        self,
-        frames: Sequence[np.ndarray],
-        boxes: np.ndarray,
-        cameras_k: np.ndarray,
-        *,
-        run_body: GraphedStage,
-        run_hands: GraphedStage | None,
+        self, frames: Sequence[np.ndarray], boxes: np.ndarray, cameras_k: np.ndarray
     ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
         """One chunk: CPU tokens, camera translations `(N, 3)` and root-relative keypoints `(N, 70, 3)`."""
-        crops, geometry = self._crop(frames, boxes, cameras_k, self._body_crop)
-        out = [t.cpu() for t in run_body(torch.from_numpy(crops), torch.from_numpy(geometry))]
+        inputs = self._crop(frames, boxes, cameras_k, self._body_crop)
+        out = self._run_body(*inputs)
         body, keypoints, cam_t = out[0], out[1].numpy(), out[2].numpy()
         n = len(frames)
-        if run_hands is None:
-            return torch.cat((body, self._ensure_neutral_hand_tokens().expand(n, -1)), dim=1), cam_t, keypoints
+        if self.hand_mode == "off":
+            return torch.cat((body, self._neutral_hand_tokens.expand(n, -1)), dim=1), cam_t, keypoints
 
         # Hand boxes come as center and size in crop units; the hand crop is a square of the larger side.
-        found = out[3].numpy() * CROP_SIZE
-        to_frame = 1.0 / geometry[:, None, :1]
-        centers = (found[..., :2] - geometry[:, None, 2:4]) * to_frame
+        found, to_crop = out[3].numpy() * CROP_SIZE, inputs[1].numpy()
+        to_frame = 1.0 / to_crop[:, None, 0, :1]
+        centers = (found[..., :2] - to_crop[:, None, :, 2]) * to_frame
         half = found[..., 2:].max(axis=-1, keepdims=True) * to_frame / 2
         hand_boxes = np.concatenate((centers - half, centers + half), axis=-1)
 
-        stride = max(self.hand_stride, self.chunk_size) if self.hand_mode == "fast" else self.hand_stride
-        picked = np.linspace(0, n - 1, num=(n + stride - 1) // stride, dtype=int)
+        # `full` mode reads the hands in half of a chunk's frames, `fast` mode only in the first one.
+        picked = np.linspace(0, n - 1, num=1 if self.hand_mode == "fast" else (n + 1) // 2, dtype=int)
         width = frames[0].shape[1]
         left = hand_boxes[picked, 0]
         left[:, [0, 2]] = width - left[:, [2, 0]] - 1  # The network only knows right hands, so mirror left ones.
-        crops, geometry = self._crop(
+        inputs = self._crop(
             [cv2.flip(frames[i], 1) for i in picked] + [frames[i] for i in picked],
             np.concatenate((left, hand_boxes[picked, 1])),
             np.concatenate((cameras_k[picked], cameras_k[picked])),
             self._hand_crop,
         )
-        hands = run_hands(torch.from_numpy(crops), torch.from_numpy(geometry)).cpu().unflatten(0, (2, -1)).numpy()
-        # Interpolate the frames in between with NumPy: PyTorch would wake a thread per CPU core for this, and
-        # each of them then spins for 200 ms.
-        at = np.interp(np.arange(n), picked, np.arange(len(picked)))
-        before = at.astype(int)
-        after = np.minimum(before + 1, len(picked) - 1)
-        weight = (at - before).astype(np.float32)[:, None]
-        left_hand, right_hand = torch.from_numpy(hands[:, before] * (1 - weight) + hands[:, after] * weight)
+        hands = self._run_hands(*inputs).unflatten(0, (2, -1)).numpy()
+        left_hand, right_hand = torch.from_numpy(_fill_between(hands, picked, n))
         return torch.cat((body, left_hand, right_hand), dim=1), cam_t, keypoints
 
     @torch.no_grad()
@@ -490,13 +415,7 @@ class Sam3DStreamExtractor:
         for start in range(0, n, size):
             # Pad a short last chunk with its last frame, because the GPU work is recorded for one batch size.
             rows = np.arange(start, start + size if self._use_compile else min(n, start + size)).clip(max=n - 1)
-            chunk = self._extract(
-                [rgb_frames[i] for i in rows],
-                bboxes_xyxy[rows],
-                cameras_k[rows],
-                run_body=self._run_body,
-                run_hands=None if self.hand_mode == "off" else self._run_hands,
-            )
+            chunk = self._extract([rgb_frames[i] for i in rows], bboxes_xyxy[rows], cameras_k[rows])
             pieces.append([part[: n - start] for part in chunk])
         tokens, cam_t, keypoints = zip(*pieces)
         cam_t = np.concatenate(cam_t)

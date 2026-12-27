@@ -5,13 +5,13 @@ less GPU work:
 
 - The context (SAM 3D Body tokens and camera) never attends to the motion, so its half of the transformer runs
   once per window, with all Euler steps in one batch, and each step only runs the motion half against it.
-- The timestep modulation is the same in every window, so the CPU computes it once per step count. Its weights,
-  a quarter of the network, never reach the GPU.
+- The timestep modulation is the same in every window, so it is computed once for each step count in use. Its
+  weights, a quarter of the network, are dropped before the rest goes to the GPU.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +19,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from .cuda_graph import compiled
 
 Attend = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -34,14 +36,29 @@ class EulerSchedule:
     final: torch.Tensor
 
 
+@torch.no_grad()
+def _euler_schedule(model: Any, num_steps: int) -> EulerSchedule:
+    """`num_steps` uniform Euler steps of a loaded `HunyuanMotionMMDiT`."""
+    times = torch.linspace(0.0, 1.0, num_steps + 1)
+    adapter = model.timestep_encoder(times[:-1]) + model.vtxt_encoder(torch.zeros(1, 1, model.vtxt_input_dim))
+    single = [block.modulation(adapter) for block in model.single_blocks]
+    return EulerSchedule(
+        times=times.tolist(),
+        refiner_time=model.text_refiner.timestep_encoder(times[:-1]),
+        motion=[block.motion_mod(adapter) for block in model.double_blocks] + single,
+        context=[block.text_mod(adapter) for block in model.double_blocks] + single,
+        final=model.final_layer.adaLN_modulation(adapter),
+    )
+
+
 class MmditLite(nn.Module):
-    """The parts of a loaded `HunyuanMotionMMDiT` that run in every window.
+    """The parts of a loaded `HunyuanMotionMMDiT` that run in every window, for solves of `step_counts` steps.
 
     Takes over the weights of `model`, which can't be used afterwards. Matrix products run in `dtype` and
     everything between them in float32.
     """
 
-    def __init__(self, model: Any, *, pred_type: str, dtype: torch.dtype) -> None:
+    def __init__(self, model: Any, *, pred_type: str, step_counts: Iterable[int], dtype: torch.dtype) -> None:
         super().__init__()
         if pred_type not in ("velocity", "x1", "x1raw"):
             raise NotImplementedError(f"Unsupported pred_type: {pred_type}")
@@ -49,14 +66,7 @@ class MmditLite(nn.Module):
             raise NotImplementedError("Only FlowHMR's context stream that ignores the motion is supported")
         self._pred_type = pred_type
         self._dtype = dtype
-        # Kept out of the module, so that `.to(device)` leaves them on the CPU.
-        self._time_encoders = (model.timestep_encoder, model.vtxt_encoder, model.text_refiner.timestep_encoder)
-        self._modulations = (
-            [b.motion_mod for b in model.double_blocks] + [b.modulation for b in model.single_blocks],
-            [b.text_mod for b in model.double_blocks] + [b.modulation for b in model.single_blocks],
-            model.final_layer.adaLN_modulation,
-        )
-        self._vtxt_dim = model.vtxt_input_dim
+        self._schedules = {num_steps: _euler_schedule(model, num_steps) for num_steps in step_counts}
         for block in model.double_blocks:
             del block.motion_mod, block.text_mod
         for block in model.single_blocks:
@@ -74,11 +84,8 @@ class MmditLite(nn.Module):
                 if isinstance(module, nn.Linear):
                     module.to(dtype)
 
-        block = model.double_blocks[0]
-        self._num_heads = block.num_heads
-        rope_cos, rope_sin = block.rotary_emb.freqs_cis
-        self.register_buffer("rope_cos", rope_cos.clone(), persistent=False)
-        self.register_buffer("rope_sin", rope_sin.clone(), persistent=False)
+        self._num_heads = model.double_blocks[0].num_heads
+        self.rotary_emb = model.double_blocks[0].rotary_emb  # the same in every block
         for block in (*model.double_blocks, *model.single_blocks):
             del block.rotary_emb
         self._motion_band = round(model.narrowband_length)
@@ -87,29 +94,35 @@ class MmditLite(nn.Module):
             model.narrowband_v2m_length if model.narrowband_tt_length is None else model.narrowband_tt_length
         )
 
-    @torch.no_grad()
+    def enable_compile(self) -> None:
+        """Compile the context pass and one Euler step, not the whole solve, in which every step would be unrolled."""
+        self.run_context = compiled(self.run_context)
+        self.run_motion = compiled(self.run_motion)
+
+    @property
+    def _device(self) -> torch.device:
+        return self.encode_motion.weight.device
+
     def schedule(self, num_steps: int) -> EulerSchedule:
-        """Precompute `num_steps` uniform Euler steps."""
-        device = self.rope_cos.device
-        times = torch.linspace(0.0, 1.0, num_steps + 1)
-        encode_time, encode_vtxt, encode_refiner_time = self._time_encoders
-        adapter = encode_time(times[:-1]) + encode_vtxt(torch.zeros(1, 1, self._vtxt_dim))
-        motion, context, final = self._modulations
+        """The Euler steps for one of the `step_counts`, on the network's device."""
+        steps = self._schedules[num_steps]
         return EulerSchedule(
-            times=times.tolist(),
-            refiner_time=encode_refiner_time(times[:-1]).to(device),
-            motion=[modulation(adapter).to(device) for modulation in motion],
-            context=[modulation(adapter).to(device) for modulation in context],
-            final=final(adapter).to(device),
+            times=steps.times,
+            refiner_time=steps.refiner_time.to(self._device),
+            motion=[row.to(self._device) for row in steps.motion],
+            context=[row.to(self._device) for row in steps.context],
+            final=steps.final.to(self._device),
         )
 
     def visibility(self, num_frames: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Which keys each frame attends to: `(W, 2 W)` motion to motion and context, `(W, W)` context to context."""
-        frames = torch.arange(num_frames, device=self.rope_cos.device)
+        frames = torch.arange(num_frames, device=self._device)
         distance = (frames[:, None] - frames).abs()
         to_motion, to_context = distance <= self._motion_band, distance <= self._context_band
         return torch.cat((to_motion, to_context), dim=1), distance <= self._context_self_band
 
+    # Fused attention kernels are no faster on windows this short, and FlowHMR avoids them with masks.
+    @sdpa_kernel(SDPBackend.MATH)
     def forward(
         self,
         feature: torch.Tensor,
@@ -120,18 +133,6 @@ class MmditLite(nn.Module):
         visible: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """SAM tokens `(W, 3072)`, camera rotations `(W, 9)` and noise `(W, 491)` -> motion latents `(W, 491)`."""
-        # Fused attention kernels are no faster on windows this short, and FlowHMR avoids them with masks.
-        with sdpa_kernel(SDPBackend.MATH):
-            return self._solve(feature, camera, noise, schedule, visible)
-
-    def _solve(
-        self,
-        feature: torch.Tensor,
-        camera: torch.Tensor,
-        noise: torch.Tensor,
-        schedule: EulerSchedule,
-        visible: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
         motion_sees, context_sees = visible
         num_steps = len(schedule.times) - 1
         context = self.run_context(feature, camera, schedule.refiner_time, schedule.context, context_sees)
@@ -221,13 +222,7 @@ class MmditLite(nn.Module):
         return x
 
     def _attend(self, qkv: torch.Tensor, q_norm: Any, k_norm: Any, attend: Attend) -> torch.Tensor:
-        q, k, v = qkv.unflatten(-1, (3, self._num_heads, -1)).permute(2, 0, 3, 1, 4)
-        out = attend(self._rotate(q_norm(q.float())).to(v), self._rotate(k_norm(k.float())).to(v), v)
+        q, k, v = qkv.unflatten(-1, (3, self._num_heads, -1)).unbind(2)
+        q, k = self.rotary_emb.apply_rotary_emb(q_norm(q.float()), k_norm(k.float()))
+        out = attend(*(heads.to(v).transpose(1, 2) for heads in (q, k, v)))
         return out.transpose(1, 2).flatten(2)
-
-    def _rotate(self, heads: torch.Tensor) -> torch.Tensor:
-        """Rotary position embedding, from frame 0 of the window in both halves."""
-        num_frames = heads.shape[2]
-        a, b = heads.unflatten(-1, (-1, 2)).unbind(-1)
-        turned = torch.stack((-b, a), dim=-1).flatten(-2)
-        return heads * self.rope_cos[:num_frames] + turned * self.rope_sin[:num_frames]

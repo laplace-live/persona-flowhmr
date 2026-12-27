@@ -27,15 +27,15 @@ def compiled(fn: Callable[..., Any]) -> Callable[..., Any]:
     fast = torch.compile(fn, fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
     failed = False
 
-    def call(*args: Any) -> Any:
+    def call(*args: Any, **kwargs: Any) -> Any:
         nonlocal failed
         if not failed:
             try:
-                return fast(*args)
+                return fast(*args, **kwargs)
             except (TorchDynamoException, FailOnRecompileLimitHit) as exc:
                 failed = True
                 logger.warning("torch.compile failed, running uncompiled: %s", str(exc)[:500])
-        return fn(*args)
+        return fn(*args, **kwargs)
 
     return call
 
@@ -43,17 +43,20 @@ def compiled(fn: Callable[..., Any]) -> Callable[..., Any]:
 @dataclass(slots=True)
 class _Recording:
     inputs: tuple[torch.Tensor, ...]
-    outputs: torch.Tensor | tuple[torch.Tensor, ...] | None
-    graph: torch.cuda.CUDAGraph | None
+    outputs: torch.Tensor | tuple[torch.Tensor, ...]
+    graph: torch.cuda.CUDAGraph
+
+
+def _to_cpu(out: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    return out.cpu() if isinstance(out, torch.Tensor) else tuple(t.cpu() for t in out)
 
 
 class GraphedStage:
-    """Calls `fn(*tensors)`, replaying its GPU work from a CUDA graph recorded once per input shape.
+    """Calls `fn(*tensors)` and returns its results on the CPU, replaying its GPU work from a CUDA graph.
 
     `fn` must be a pure function of its tensor arguments: fixed output shapes, no CPU-GPU syncs, no
-    data-dependent branches. All stages share one memory pool, because the GPU worker never runs two of
-    them at once. So the next call of any stage may overwrite the returned tensors, and callers have to
-    copy what they keep.
+    data-dependent branches. Its work is recorded once per input shape. All stages share one memory pool,
+    because the GPU worker never runs two of them at once.
     """
 
     _pool_owner: torch.cuda.CUDAGraph | None = None
@@ -66,6 +69,8 @@ class GraphedStage:
 
     @torch.no_grad()
     def __call__(self, *inputs: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        if not self._enabled:
+            return _to_cpu(self._fn(*(t.to(self._device, copy=True) for t in inputs)))
         key = tuple((t.shape, t.dtype) for t in inputs)
         rec = self._recordings.get(key)
         if rec is None:
@@ -73,16 +78,11 @@ class GraphedStage:
         else:
             for buffer, value in zip(rec.inputs, inputs):
                 buffer.copy_(value, non_blocking=True)
-        if rec.graph is None:
-            return self._fn(*rec.inputs)
         rec.graph.replay()
-        assert rec.outputs is not None
-        return rec.outputs
+        return _to_cpu(rec.outputs)  # The next call of any stage overwrites them on the GPU.
 
     def _record(self, inputs: tuple[torch.Tensor, ...]) -> _Recording:
         buffers = tuple(t.to(self._device, copy=True) for t in inputs)
-        if not self._enabled:
-            return _Recording(buffers, None, None)
         # Compile kernels, pick cuDNN algorithms and fill caches before recording: all of these sync.
         for _ in range(2):
             self._fn(*buffers)

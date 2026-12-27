@@ -3,31 +3,34 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
 
-from persona_flowhmr import cuda_graph
+from persona_flowhmr import cuda_graph, perception
 from persona_flowhmr.cuda_graph import GraphedStage, compiled
 from persona_flowhmr.paths import bootstrap_runtime
 from persona_flowhmr.perception import BatchedYoloxTracker
 
 CPU = torch.device("cpu")
+MakeDetector = Callable[..., BatchedYoloxTracker]
 
 
-def _detector(model: Any, *, yolo_stride: int = 2) -> BatchedYoloxTracker:
-    """The detector on the CPU, around `model` instead of the checkpoint."""
-    detector = BatchedYoloxTracker.__new__(BatchedYoloxTracker)
-    detector.device, detector._dtype, detector._use_compile = CPU, torch.float32, False
-    detector.bbox_thr, detector.nms_thr, detector.ema_alpha = 0.45, 0.30, 1.0
-    detector.model = model
-    detector.configure(test_size=(416, 416), yolo_stride=yolo_stride)
-    return detector
+@pytest.fixture
+def make_detector(monkeypatch: pytest.MonkeyPatch) -> MakeDetector:
+    """Builds the detector on the CPU, around any network instead of the checkpoint."""
+
+    def make(model: torch.nn.Module | None = None, **settings: Any) -> BatchedYoloxTracker:
+        monkeypatch.setattr(perception, "load_yolox", lambda _ckpt_path: model or torch.nn.Identity())
+        return BatchedYoloxTracker(device="cpu", ema_alpha=1.0, **settings)
+
+    return make
 
 
-def test_detector_decodes_boxes_like_yolox() -> None:
+def test_detector_decodes_boxes_like_yolox(make_detector: MakeDetector) -> None:
     bootstrap_runtime()
     from yolox.exp import get_exp
 
@@ -37,25 +40,27 @@ def test_detector_decodes_boxes_like_yolox() -> None:
     with torch.no_grad():
         center, size, objectness, classes = model(images.flip(-1).permute(0, 3, 1, 2).float()).split((2, 2, 1, 80), -1)
         model.head.decode_in_inference = False
-        decoded = _detector(model)._detect(images)
+        decoded = make_detector(model)._detect(images)
 
-    assert decoded.shape == (2, 52 * 52 + 26 * 26 + 13 * 13, 7)
+    assert decoded.shape == (2, 52 * 52 + 26 * 26 + 13 * 13, 6)
     score, label = classes.max(-1, keepdim=True)
-    expected = torch.cat((center - size / 2, center + size / 2, objectness, score, label.float()), dim=-1)
+    expected = torch.cat((center - size / 2, center + size / 2, objectness * score, label.float()), dim=-1)
     torch.testing.assert_close(decoded, expected, rtol=1e-5, atol=1e-3)
 
 
-def test_detector_covers_the_last_frame_and_both_sides_of_a_cut() -> None:
-    detector = _detector(None)
+def test_detector_covers_the_last_frame_and_both_sides_of_a_cut(make_detector: MakeDetector) -> None:
+    detector = make_detector()
     cut_at_5 = [i == 5 for i in range(9)]
     assert detector._frames_to_detect(9) == [0, 2, 4, 6, 8]
     assert detector._frames_to_detect(6) == [0, 2, 4, 5]
     assert detector._frames_to_detect(9, cut_at_5) == [0, 2, 4, 5, 6, 8]
-    assert _detector(None, yolo_stride=1)._frames_to_detect(3) == [0, 1, 2]
+    assert make_detector(yolo_stride=1)._frames_to_detect(3) == [0, 1, 2]
 
 
 @pytest.mark.parametrize("recorded_batch", [2, 5, 8])
-def test_detector_runs_any_number_of_frames_in_the_recorded_batch_size(recorded_batch: int) -> None:
+def test_detector_runs_any_number_of_frames_in_the_recorded_batch_size(
+    recorded_batch: int, make_detector: MakeDetector
+) -> None:
     batches: list[int] = []
 
     def fake_network(images: torch.Tensor) -> torch.Tensor:
@@ -63,10 +68,10 @@ def test_detector_runs_any_number_of_frames_in_the_recorded_batch_size(recorded_
         batches.append(len(images))
         assert (images[:, :, 208:] == 114).all()  # portrait frames fill half of the square
         x = images[:, 415, 207, 0].float()
-        person = torch.stack((x, x * 0 + 50, x + 100, x * 0 + 200, x * 0 + 1, x * 0 + 1, x * 0), dim=1)
+        person = torch.stack((x, x * 0 + 50, x + 100, x * 0 + 200, x * 0 + 1, x * 0), dim=1)
         return torch.stack((person, person * 0), dim=1)
 
-    detector = _detector(None)
+    detector = make_detector()
     detector._run_detector = fake_network  # type: ignore[assignment]
     detector._batch_size = recorded_batch
     frames = [np.full((832, 416, 3), 10 + 2 * i, dtype=np.uint8) for i in range(9)]
@@ -124,5 +129,5 @@ def test_stage_replays_new_inputs_without_calling_the_function_again() -> None:
     stage = GraphedStage(network, gpu)
     for batch in (4, 7, 4, 4, 7):
         x = torch.randn(batch, 64)
-        torch.testing.assert_close(stage(x).cpu(), (x.to(gpu) @ weights).relu().sum(-1).cpu())
+        torch.testing.assert_close(stage(x), (x.to(gpu) @ weights).relu().sum(-1).cpu())
     assert calls == [4, 4, 4, 7, 7, 7]  # two rehearsals and a recording for each shape

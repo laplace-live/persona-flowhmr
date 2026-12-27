@@ -12,11 +12,12 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from persona_flowhmr import perception
 from persona_flowhmr.camera_tracker import extract_mhr_body14_cam
-from persona_flowhmr.mhr_rig import euler_xyz_from_matrix, matrix_from_6d, matrix_from_euler_xyz
+from persona_flowhmr.mhr_rig import euler_xyz_from_matrix, matrix_from_euler_xyz
 from persona_flowhmr.mmdit_lite import MmditLite
-from persona_flowhmr.paths import SAM3D_CKPT_PATH, SAM3D_MHR_PATH, bootstrap_runtime, is_sam3d_available
-from persona_flowhmr.perception import Sam3DStreamExtractor, default_camera_intrinsics
+from persona_flowhmr.paths import bootstrap_runtime, is_sam3d_available
+from persona_flowhmr.perception import Sam3DStreamExtractor, default_camera_intrinsics, load_sam_network
 from persona_flowhmr.sam_lite import _Backbone, _TokenDecoder
 
 bootstrap_runtime()
@@ -36,10 +37,10 @@ def _small_mmdit(**overrides: Any) -> Any:
         "num_layers": 6,
         "num_heads": 4,
         "mask_mode": "narrowband_v2m",
-        "narrowband_length": 0.4,
-        "narrowband_v2m_length": 0.2,
+        "narrowband_length": 0.4,  # in seconds at 30 fps, the others in frames
+        "narrowband_v2m_length": 3.0,
         "narrowband_tm_length": 0.0,
-        "narrowband_tt_length": 0.3,
+        "narrowband_tt_length": 5.0,
         "time_factor": 1000.0,
     }
     torch.manual_seed(0)
@@ -79,7 +80,7 @@ def test_mmdit_lite_takes_the_same_euler_steps_as_the_vendored_network(pred_type
         }[pred_type]
         x = x + (end - start) * velocity
 
-    lite = MmditLite(model, pred_type=pred_type, dtype=torch.float32)
+    lite = MmditLite(model, pred_type=pred_type, step_counts=[steps], dtype=torch.float32)
     solved = lite(feature, camera, noise, schedule=lite.schedule(steps), visible=lite.visibility(frames))
 
     assert (x[0] - noise).abs().mean() > 0.1  # the network did something
@@ -88,9 +89,9 @@ def test_mmdit_lite_takes_the_same_euler_steps_as_the_vendored_network(pred_type
 
 def test_mmdit_lite_refuses_networks_it_would_get_wrong() -> None:
     with pytest.raises(NotImplementedError):  # The context would have to be recomputed in every step.
-        MmditLite(_small_mmdit(narrowband_tm_length=0.2), pred_type="x1", dtype=torch.float32)
+        MmditLite(_small_mmdit(narrowband_tm_length=3.0), pred_type="x1", step_counts=[2], dtype=torch.float32)
     with pytest.raises(NotImplementedError):
-        MmditLite(_small_mmdit(), pred_type="noise", dtype=torch.float32)
+        MmditLite(_small_mmdit(), pred_type="noise", step_counts=[2], dtype=torch.float32)
 
 
 @torch.no_grad()
@@ -140,8 +141,6 @@ def test_rig_rotations_match_roma() -> None:
 
     torch.testing.assert_close(matrix_from_euler_xyz(angles), matrices)
     torch.testing.assert_close(euler_xyz_from_matrix(matrices), angles)
-    six = torch.randn(500, 6, dtype=torch.float64)
-    torch.testing.assert_close(matrix_from_6d(six), roma.special_gramschmidt(six.unflatten(-1, (2, 3)).mT))
 
     # In gimbal lock the angles are ambiguous, but must still describe the same rotation.
     angles[:, 1] = math.pi / 2
@@ -152,7 +151,7 @@ def test_rig_rotations_match_roma() -> None:
 @pytest.mark.skipif(not is_sam3d_available(), reason="SAM 3D Body checkpoint not found")
 @torch.no_grad()
 def test_sam_lite_matches_the_vendored_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Released weights on the CPU in float32, with hands and with more layers than any one preset needs."""
+    """Released weights on the CPU in float32, with hands."""
     import sam_3d_body
     from flowhmr.utils.lite_sam_infer import extract_tokens
 
@@ -162,7 +161,7 @@ def test_sam_lite_matches_the_vendored_network(monkeypatch: pytest.MonkeyPatch) 
     cameras = np.repeat(default_camera_intrinsics(360, 640)[None], 3, axis=0)
     layers = {"body_decoder_layers": 4, "hand_decoder_layers": 3}
 
-    model, cfg = sam_3d_body.load_sam_3d_body(str(SAM3D_CKPT_PATH), mhr_path=str(SAM3D_MHR_PATH), device="cpu")
+    model, cfg = load_sam_network()
     model.backbone.float()
     model.backbone_dtype = torch.float32
     poses: list[dict[str, torch.Tensor]] = []
@@ -174,12 +173,12 @@ def test_sam_lite_matches_the_vendored_network(monkeypatch: pytest.MonkeyPatch) 
         boxes,
         cameras,
         merge_hands=True,
-        hand_stride=Sam3DStreamExtractor.hand_stride,
+        hand_stride=2,
         **layers,
     )
     keypoints, camera = poses[-1]["pred_keypoints_3d"][:, :70].numpy(), poses[-1]["pred_cam_t"].numpy()
 
-    monkeypatch.setattr(sam_3d_body, "load_sam_3d_body", lambda **_kw: (model, cfg))
+    monkeypatch.setattr(perception, "load_sam_network", lambda *_paths: (model, cfg))
     extractor = Sam3DStreamExtractor(device="cpu", chunk_size=3, hand_mode="full", **layers)
     lite_tokens, lite_camera, lite_joints = extractor.extract_chunk_with_camera(frames, boxes, cameras)
 

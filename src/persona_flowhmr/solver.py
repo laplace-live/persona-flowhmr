@@ -15,8 +15,8 @@ import numpy as np
 import torch
 import yaml
 
-from .config import SAM_TOKEN_DIM
-from .cuda_graph import GraphedStage, compiled
+from .config import LATENCY_PRESETS, SAM_TOKEN_DIM
+from .cuda_graph import GraphedStage
 from .mmdit_lite import MmditLite
 from .paths import FLOWHMR_CFG_PATH, FLOWHMR_CKPT_PATH, bootstrap_runtime
 
@@ -79,11 +79,12 @@ class FlowHMRWindowSolver:
         self.latent_dim = int(model.motion_input_dim)
         self.base_seed = int(base_seed)
         dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self._net = MmditLite(model.eval(), pred_type=self.pred_type, dtype=dtype).to(self.device)
+        step_counts = {self.default_steps, *(preset.ode_steps for preset in LATENCY_PRESETS.values())}
+        net = MmditLite(model.eval(), pred_type=self.pred_type, step_counts=step_counts, dtype=dtype)
+        self._net = net.to(self.device)
         self._use_compile = bool(use_compile and self.device.type == "cuda")
         if self._use_compile:
-            self._net.run_context = compiled(self._net.run_context)
-            self._net.run_motion = compiled(self._net.run_motion)
+            self._net.enable_compile()
         self._stages: dict[tuple[int, int], GraphedStage] = {}
 
         self._noise_cache: dict[int, torch.Tensor] = {}
@@ -121,7 +122,7 @@ class FlowHMRWindowSolver:
         return stage
 
     @torch.no_grad()
-    def warmup(self, window_frames: int, steps: int = 2) -> float:
+    def warmup(self, window_frames: int, steps: int) -> float:
         """Solve a dummy window, to compile and record the GPU work for this window length and step count."""
         t0 = time.perf_counter()
         self.solve_window(torch.zeros((window_frames, SAM_TOKEN_DIM)), list(range(window_frames)), ode_steps=steps)
@@ -150,6 +151,6 @@ class FlowHMRWindowSolver:
         else:
             camera = torch.as_tensor(camera_r_w_9, dtype=torch.float32).reshape(w_len, 9)
         noise = self._noise_for_frame_indices(frame_indices)
-        out_np = self._stage(w_len, steps)(sam_tokens_w_3072.float(), camera, noise).cpu().numpy()
+        out_np = self._stage(w_len, steps)(sam_tokens_w_3072.float(), camera, noise).numpy()
         self.last_solve_ms = (time.perf_counter() - t_start) * 1000.0
         return out_np

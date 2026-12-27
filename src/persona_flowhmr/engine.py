@@ -920,11 +920,11 @@ class StreamingMocapEngine:
             is_sam = isinstance(extractor, Sam3DStreamExtractor)
             sam_stride = max(1, self.config.effective_sam_stride()) if is_sam else 1
             keyframe_mode = sam_stride > 1  # sparse SAM keyframes, lerped tokens in between
-            sync_cuda = torch.cuda.is_available()
+            batch_frames = kf_chunk * sam_stride
 
             # Pre-compile SAM 3D Body + MMDiT static shapes before buffering starts so live windows
             # never pay Dynamo/Triton compilation latency mid-stream.
-            yolox.warmup(kf_chunk * sam_stride)
+            yolox.warmup(batch_frames)
             if is_sam:
                 extractor.warmup()
             self._solver.warmup(preset.window_frames, steps=preset.ode_steps)
@@ -958,7 +958,7 @@ class StreamingMocapEngine:
             while not self._stop_event.is_set() and not eos_reached:
                 if keyframe_mode:
                     first_kf = keyframes.prev_kf_idx is None
-                    batch_goal = 1 + (kf_chunk - 1) * sam_stride if first_kf else kf_chunk * sam_stride
+                    batch_goal = 1 + (kf_chunk - 1) * sam_stride if first_kf else batch_frames
                 else:
                     have = (history[-1].frame_index + 1) if history else 0
                     batch_goal = min(kf_chunk, max(1, next_emit_frame + preset.future_frames - have))
@@ -1024,8 +1024,6 @@ class StreamingMocapEngine:
 
                     t0 = time.perf_counter()
                     bboxes = yolox.detect_and_track_batch(rgb_list, reset_flags=cut_or_reset)
-                    if sync_cuda:
-                        torch.cuda.synchronize()
                     t1 = time.perf_counter()
 
                     if track_cam:
@@ -1119,8 +1117,6 @@ class StreamingMocapEngine:
                         else:
                             tokens = _extract_dense(extractor, rgb_list, bboxes, cam_k, stream_resets)
 
-                    if sync_cuda:
-                        torch.cuda.synchronize()
                     t2 = time.perf_counter()
 
                     metas: list[_PendingFrameMeta] = []
