@@ -54,6 +54,7 @@ class _MotionDownload(FileResponse):
 
 
 _PICKER_LOCK = threading.Lock()
+_SETUP_LOCK = threading.Lock()  # Two downloads at once would write to the same `.part` files.
 
 _TK_PICK_VIDEO_SCRIPT = """
 import ctypes, json, sys, tkinter as tk
@@ -887,7 +888,8 @@ def create_app(engine: StreamingMocapEngine | None = None) -> FastAPI:
     @app.post("/api/setup-models")
     def api_setup_models(req: SetupModelsRequest) -> dict[str, Any]:
         try:
-            return download_missing_models(hf_token=req.hf_token, face=req.face)
+            with _SETUP_LOCK:
+                return download_missing_models(hf_token=req.hf_token, face=req.face)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

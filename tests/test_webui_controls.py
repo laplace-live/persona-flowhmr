@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -174,3 +176,21 @@ def test_face_files_are_downloaded_by_their_own_button(monkeypatch: pytest.Monke
         failed = client.post("/api/setup-models", json={"face": True})
         assert failed.status_code == 500 and "gmr_head.tflite" in failed.json()["detail"]
     assert requests == [("hf_x", False), (None, True), (None, True)]
+
+
+def test_both_download_buttons_at_once_download_one_after_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    running, at_once = [], []
+
+    def download(hf_token: str | None, *, face: bool) -> dict:
+        running.append(face)
+        time.sleep(0.1)
+        at_once.append(len(running))
+        running.remove(face)
+        return {}
+
+    monkeypatch.setattr(web_ui, "download_missing_models", download)
+    app = web_ui.create_app(StreamingMocapEngine(EngineConfig()))
+    with TestClient(app) as client, ThreadPoolExecutor() as pool:
+        clicks = [pool.submit(client.post, "/api/setup-models", json=body) for body in ({}, {"face": True})]
+        assert [click.result().status_code for click in clicks] == [200, 200]
+    assert at_once == [1, 1]

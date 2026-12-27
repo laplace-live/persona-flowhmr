@@ -534,9 +534,6 @@ class StreamingMocapEngine:
                 self.telemetry.camera_elevation_deg = 0.0
                 self.telemetry.camera_fov_deg = 0.0
 
-            if self._vmc_sender is not None:
-                self._vmc_sender.set_target(self.config.vmc_host, int(self.config.vmc_port))
-
         if was_running and (changed - _LIVE_FIELDS):
             self._stop_workers(wait=True)
             self.start()  # also reconnects the Plugin API client
@@ -1509,6 +1506,13 @@ class StreamingMocapEngine:
                 self.telemetry.camera_azimuth_deg = 0.0
                 self.telemetry.camera_elevation_deg = 0.0
                 self.telemetry.camera_fov_deg = 0.0
+
+            vmc_target = (self.config.vmc_host, int(self.config.vmc_port))
+            if self._vmc_sender is not None and vmc_target != (self._vmc_sender.host, self._vmc_sender.port):
+                if vmc_shows_face:  # The avatar at the old address would keep the last expression.
+                    self._release_vmc_face(pose)
+                    vmc_shows_face = False
+                self._vmc_sender.set_target(*vmc_target)
 
             if self.config.vmc_enabled and self._vmc_sender is not None:
                 bones = pose_to_vmc_bones(

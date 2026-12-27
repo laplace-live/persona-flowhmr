@@ -160,7 +160,7 @@ def test_switching_playout_fps_live_keeps_a_steady_tick_cadence(
     sent_at: list[float] = []
 
     class FakeSender:
-        packets_sent = 0
+        host, port, packets_sent = eng.config.vmc_host, eng.config.vmc_port, 0
 
         def send_pose(self, bones: object, *, camera: object = None, expressions: object = None) -> None:
             sent_at.append(clock.t)

@@ -57,6 +57,11 @@ def test_someone_who_never_stops_smiling_still_smiles() -> None:
     assert min(shown["mouthSmileLeft"].min(), shown["mouthSmileRight"].min()) > 0.6
 
 
+def test_shape_that_rests_at_full_weight_shows_nothing() -> None:
+    shown = _show([_reading(jawOpen=1.0, mouthPucker=1.0)] * 60)
+    assert shown["jawOpen"].max() == shown["mouthPucker"].max() == 0
+
+
 def test_blinks_shut_the_eyes_and_leave_the_gaze_alone() -> None:
     relaxed = _reading()
     # Eyes read as if they rolled down behind the lids.

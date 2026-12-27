@@ -158,11 +158,16 @@ def _play(instance: StreamingMocapEngine, monkeypatch: pytest.MonkeyPatch, *, fa
     packets = []
 
     class FakeSender:
-        packets_sent = 0
+        host, port, packets_sent = instance.config.vmc_host, instance.config.vmc_port, 0
+        ports = []
+
+        def set_target(self, host: str, port: int) -> None:
+            self.host, self.port = host, port
 
         def send_pose(self, bones, *, camera=None, expressions=None, release_face=False) -> None:
             assert len(bones) == (54 if face else 52)
             packets.append((None if expressions is None else dict(expressions)["jawOpen"], release_face))
+            self.ports.append(self.port)
             at_packet(len(packets))
 
     monkeypatch.setattr(engine, "time", _FakeClock(instance._stop_event.set))
@@ -189,6 +194,18 @@ def test_avatar_gets_its_face_back_when_vmc_is_switched_off(monkeypatch: pytest.
 
     assert _play(instance, monkeypatch, face=True, at_packet=switch_off) == [(0.5, False)] * 5 + [(0.0, True)] * 2
     assert times[5] - times[4] < 0.05  # right away, not when the stream stops
+
+
+def test_avatar_gets_its_face_back_when_vmc_goes_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    instance = StreamingMocapEngine(EngineConfig(preset="ultra_low"))
+
+    def move(packets: int) -> None:
+        if packets == 5:
+            instance.update_live_settings({"vmc_port": 40000})
+
+    packets = _play(instance, monkeypatch, face=True, at_packet=move)
+    assert packets[:8] == [(0.5, False)] * 5 + [(0.0, True)] * 2 + [(0.5, False)]
+    assert instance._vmc_sender.ports[:8] == [39539] * 7 + [40000]  # The old address got the release.
 
 
 def test_without_a_face_vmc_is_left_as_it_was(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -224,7 +224,8 @@ class FaceTrack:
         """The blend shapes that turn the performer's resting face into this one."""
         rest = self._rest
         assert rest is not None
-        shapes = np.clip((reading[_SHAPES] - rest[_SHAPES]) / (1 - rest[_SHAPES]), 0, 1)
+        # A face can rest with a shape at full weight, which leaves nothing to divide by.
+        shapes = np.clip((reading[_SHAPES] - rest[_SHAPES]) / np.maximum(1 - rest[_SHAPES], 0.05), 0, 1)
 
         shapes[_TONGUE] = (reading[_TONGUE] - 0.7) / 0.25  # Under that, it is a tongue that shows between the lips.
         # A chin that pushes the upper lip up is part of a shrug, while GMR takes it for a lip drawn up off the teeth.
