@@ -11,6 +11,7 @@ less GPU work:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -64,6 +65,8 @@ class MmditLite(nn.Module):
             raise NotImplementedError(f"Unsupported pred_type: {pred_type}")
         if model.mask_mode != "narrowband_v2m" or model.narrowband_tm_length != 0 or model.insert_start_token:
             raise NotImplementedError("Only FlowHMR's context stream that ignores the motion is supported")
+        if model.with_long_skip_connection or not model.double_blocks[0].apply_rope_to_single_branch:
+            raise NotImplementedError("Long skip connections and positions shared by both streams are unsupported")
         self._pred_type = pred_type
         self._dtype = dtype
         self._schedules = {num_steps: _euler_schedule(model, num_steps) for num_steps in step_counts}
@@ -89,9 +92,11 @@ class MmditLite(nn.Module):
         for block in (*model.double_blocks, *model.single_blocks):
             del block.rotary_emb
         self._motion_band = round(model.narrowband_length)
-        self._context_band = round(model.narrowband_v2m_length)
-        self._context_self_band = round(
-            model.narrowband_v2m_length if model.narrowband_tt_length is None else model.narrowband_tt_length
+        to_context, among_context = model.narrowband_v2m_length, model.narrowband_tt_length
+        # Unlike the motion band, these two cover the whole window when the config sets them to zero or less.
+        self._context_band, self._context_self_band = (
+            round(band) if band > 0 else math.inf
+            for band in (to_context, to_context if among_context is None else among_context)
         )
 
     def enable_compile(self) -> None:

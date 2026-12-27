@@ -21,8 +21,6 @@ StageFn = Callable[..., "torch.Tensor | tuple[torch.Tensor, ...]"]
 
 def compiled(fn: Callable[..., Any]) -> Callable[..., Any]:
     """`torch.compile` for one static shape at a time, going back to plain `fn` for good if compilation fails."""
-    from torch._dynamo.exc import FailOnRecompileLimitHit, TorchDynamoException
-
     # `GraphedStage` records the graphs, so the compiler must not.
     fast = torch.compile(fn, fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
     failed = False
@@ -32,9 +30,12 @@ def compiled(fn: Callable[..., Any]) -> Callable[..., Any]:
         if not failed:
             try:
                 return fast(*args, **kwargs)
-            except (TorchDynamoException, FailOnRecompileLimitHit) as exc:
+            except torch.OutOfMemoryError:
+                raise  # Not a compiler problem, and running uncompiled would not free any memory.
+            except Exception as exc:  # Triton can also fail when a kernel first launches, with any type of error.
                 failed = True
-                logger.warning("torch.compile failed, running uncompiled: %s", str(exc)[:500])
+                reason = f"{type(exc).__name__}: {exc}"[:500]
+                logger.warning("torch.compile failed, running uncompiled: %s", reason)
         return fn(*args, **kwargs)
 
     return call

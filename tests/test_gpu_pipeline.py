@@ -95,16 +95,18 @@ def test_stage_without_a_gpu_calls_the_function_and_keeps_its_own_inputs() -> No
     assert stage(torch.full((5,), 4.0)).tolist() == [2.0] * 5
 
 
-@pytest.mark.parametrize("error", ["Unsupported", "FailOnRecompileLimitHit"])
+@pytest.mark.parametrize(
+    "error", [torch._dynamo.exc.Unsupported, torch._dynamo.exc.FailOnRecompileLimitHit, FileNotFoundError]
+)
 def test_failed_compilation_falls_back_once_and_for_good(
-    error: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    error: type[Exception], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     attempts = []
 
     def broken_compile(fn: Any, **_options: Any) -> Any:
         def fast(*_args: Any) -> Any:
             attempts.append(1)
-            raise getattr(torch._dynamo.exc, error)("cannot compile this")
+            raise error("cannot compile this")
 
         return fast
 
@@ -113,7 +115,7 @@ def test_failed_compilation_falls_back_once_and_for_good(
     with caplog.at_level(logging.WARNING, logger=cuda_graph.__name__):
         assert [double(1), double(2), double(3)] == [2, 4, 6]
     assert len(attempts) == 1
-    assert len(caplog.records) == 1
+    assert [record.args for record in caplog.records] == [(f"{error.__name__}: cannot compile this",)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs an NVIDIA GPU")

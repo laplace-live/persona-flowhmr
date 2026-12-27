@@ -54,10 +54,21 @@ def _small_mmdit(**overrides: Any) -> Any:
     return model
 
 
-@pytest.mark.parametrize("pred_type", ["velocity", "x1", "x1raw"])
+@pytest.mark.parametrize(
+    ("pred_type", "overrides"),
+    [
+        ("velocity", {}),
+        ("x1", {}),
+        ("x1raw", {}),
+        ("x1", {"narrowband_v2m_length": -1.0, "narrowband_tt_length": None}),  # context visible everywhere
+        ("x1", {"narrowband_v2m_length": 0.3, "narrowband_tt_length": 0.0}),  # 0.3 rounds to the same frame only
+    ],
+)
 @torch.no_grad()
-def test_mmdit_lite_takes_the_same_euler_steps_as_the_vendored_network(pred_type: str) -> None:
-    model = _small_mmdit()
+def test_mmdit_lite_takes_the_same_euler_steps_as_the_vendored_network(
+    pred_type: str, overrides: dict[str, Any]
+) -> None:
+    model = _small_mmdit(**overrides)
     frames, steps = 24, 5
     feature, camera, noise = torch.randn(frames, 3072), torch.randn(frames, 9), torch.randn(frames, 491)
 
@@ -90,6 +101,9 @@ def test_mmdit_lite_takes_the_same_euler_steps_as_the_vendored_network(pred_type
 def test_mmdit_lite_refuses_networks_it_would_get_wrong() -> None:
     with pytest.raises(NotImplementedError):  # The context would have to be recomputed in every step.
         MmditLite(_small_mmdit(narrowband_tm_length=3.0), pred_type="x1", step_counts=[2], dtype=torch.float32)
+    for unsupported in ({"with_long_skip_connection": True}, {"apply_rope_to_single_branch": False}):
+        with pytest.raises(NotImplementedError):
+            MmditLite(_small_mmdit(**unsupported), pred_type="x1", step_counts=[2], dtype=torch.float32)
     with pytest.raises(NotImplementedError):
         MmditLite(_small_mmdit(), pred_type="noise", step_counts=[2], dtype=torch.float32)
 
