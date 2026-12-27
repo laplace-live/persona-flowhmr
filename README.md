@@ -89,7 +89,7 @@ Managed with **[uv](https://docs.astral.sh/uv/)** (`pyproject.toml` + `uv.lock`,
    ```bash
    uv run persona-flowhmr setup
    ```
-3. For face tracking, also download Google's face networks (1.9 GB, from Hugging Face or ModelScope):
+3. For face tracking, also download Google's face networks (2 GB, from Hugging Face or ModelScope):
    ```bash
    uv run persona-flowhmr setup --face
    ```

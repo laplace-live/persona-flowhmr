@@ -310,7 +310,7 @@ _DASHBOARD_HTML = """<!doctype html>
         <div id="faceSetup" style="display:none;">
           <div class="row">
             <span style="font-size:12px;color:var(--muted);">Face tracking needs Google's GMR and GNM files.</span>
-            <button id="faceSetupBtn" type="button" style="flex:none;" onclick="setupFace()">Download (1.9 GB)</button>
+            <button id="faceSetupBtn" type="button" style="flex:none;" onclick="setupFace()">Download (2 GB)</button>
           </div>
           <div id="faceSetupError" role="alert" style="margin-top:6px;font-size:12px;color:var(--bad);"></div>
         </div>

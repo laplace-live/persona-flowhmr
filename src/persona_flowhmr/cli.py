@@ -398,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_setup = sub.add_parser("setup", help="Verify/download public & SAM 3D Body checkpoints")
     p_setup.add_argument("--hf-token", default="", help="Hugging Face access token for gated sam-3d-body-dinov3")
-    p_setup.add_argument("--face", action="store_true", help="Also download Google's face networks (1.9 GB)")
+    p_setup.add_argument("--face", action="store_true", help="Also download Google's face networks (2 GB)")
     p_setup.set_defaults(func=cmd_setup)
 
     p_serve = sub.add_parser("serve", help="Launch the external app Web UI & API server")
