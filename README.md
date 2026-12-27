@@ -14,7 +14,7 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
   - Records each network's GPU work once as a CUDA graph and relaunches it with a single call, so the GPU never waits for Python between kernels.
   - Batched FP16 `YOLOX-L` (`416x416` stride-2 with linear bbox interpolation, ~0.9 ms/frame) + loop-aware online `ByteTrack` stabilizer.
   - `SAM 3D Body Lite` with FP16 matrix products on a float32 token stream, an MHR rig cut down to its 70 keypoints, configurable decoder depth (`3`/`4`/`6` layers), and `hand_mode` (`off` in-distribution neutral hands ~3.4 ms/frame effective, `fast` 2-layer hands, or `full` 6-layer hands).
-  - FP16 `FlowHMR` 460M MMDiT sliding-window Euler ODE solver that computes the SAM context once per window (~10–15 ms @ 4–6 steps), with algebraically phase-locked batching (`0` idle cadence stalls across infinite video loops), antipodal SLERP overlap crossfading, and continuous `srv_xz` horizontal root velocity integration.
+  - FP16 `FlowHMR` 460M MMDiT sliding-window Euler ODE solver that computes the SAM context once per window (~5–8 ms @ 4–6 steps), with algebraically phase-locked batching (`0` idle cadence stalls across infinite video loops), antipodal SLERP overlap crossfading, and continuous `srv_xz` horizontal root velocity integration.
   - Zero dependency on gated `smplh/neutral/model.npz` or `facebook/VGGT-Omega`.
 - **Dual Persona Integration:**
   - **VMC over UDP (`127.0.0.1:39539`):** Atomic OSC 1.0 `#bundle` datagrams containing `/VMC/Ext/Root/Pos`, all **52 SMPL-H body + finger humanoid bones** (`/VMC/Ext/Bone/Pos`), optionally `/VMC/Ext/Cam` (Unity camera position, quaternion, FOV), and `/VMC/Ext/OK` at constant 30 or 60 Hz (1 ms Windows timer resolution).
@@ -52,16 +52,16 @@ Load is the share of time the tracking worker is busy. At 100% it can't keep up 
 
 | Settings | Latency | RTX PRO 6000 Blackwell *(measured)* | RTX 4070 Ti Super, 5070 Ti *(estimate)* | RTX 4070, 5070 *(estimate)* | RTX 4060 Ti, 5060 *(estimate)* |
 | --- | --- | --- | --- | --- | --- |
-| `ultra_low` | 0.81 s | 23% | 40% | 52% | 73% |
-| `ultra_low` + `fast` hands | 0.81 s | 35% | 67% | 91% | Too slow |
-| `ultra_low` + `full` hands + YOLOX `640` | 0.81 s | 36% | 70% | 97% | Too slow |
-| `low` *(default)* | 1.06 s | 20% | 37% | 51% | 75% |
-| `low` without camera tracking | 1.06 s | 17% | 35% | 49% | 74% |
-| `low` + `fast` hands | 1.06 s | 27% | 55% | 76% | Too slow |
-| `low` + `full` hands + YOLOX `640` | 1.06 s | 35% | 73% | Too slow | Too slow |
-| `balanced` | 1.46 s | 25% | 46% | 68% | Too slow |
-| `high` | 2.16 s | 27% | 52% | 75% | Too slow |
-| `max` | 3.21 s | 25% | 47% | 70% | Too slow |
+| `ultra_low` | 0.82 s | 19% | 36% | 48% | 70% |
+| `ultra_low` + `fast` hands | 0.82 s | 28% | 61% | 85% | Too slow |
+| `ultra_low` + `full` hands + YOLOX `640` | 0.82 s | 30% | 65% | 92% | Too slow |
+| `low` *(default)* | 1.07 s | 17% | 34% | 48% | 72% |
+| `low` without camera tracking | 1.07 s | 15% | 32% | 46% | 69% |
+| `low` + `fast` hands | 1.07 s | 24% | 52% | 73% | Too slow |
+| `low` + `full` hands + YOLOX `640` | 1.07 s | 31% | 70% | Too slow | Too slow |
+| `balanced` | 1.47 s | 20% | 46% | 67% | Too slow |
+| `high` | 2.17 s | 23% | 50% | 72% | Too slow |
+| `max` | 3.22 s | 23% | 47% | 69% | Too slow |
 
 - **How it was measured:** 1080p video at 30 fps, 60 fps output and camera tracking on, on a PC with a Ryzen 9 9950X3D. The estimates come from the same PC, with enough extra work in every network to match the smaller card's compute.
 - **LAPLACE Persona on the same GPU:** add Persona's own share to the load. On a 4K display at 120 Hz it took 7% of the RTX PRO 6000, which would be about 30% of an RTX 4070 or 45% of an RTX 5060. A lower resolution or frame rate shrinks it.
