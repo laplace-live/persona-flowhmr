@@ -53,7 +53,8 @@ _NOISE = np.zeros(READING_SIZE, dtype=np.float32)
 _NOISE[_SHAPES], _NOISE[_UPPER_LIDS], _NOISE[_LOWER_LIDS], _NOISE[_GAZE] = 0.06, 0.1, 0.1, 3.0
 _NEIGHBORS = {-2: 0.6, -1: 0.9, 0: 1.0, 1: 0.9, 2: 0.6}
 
-# A face that can't be read keeps its expression for this many frames, then relaxes over the others.
+# A face that can't be read keeps its expression for this many frames, then relaxes over the others. So does one that is
+# lost at a cut: the performance goes on through it, and a jump would show on avatars whose own camera doesn't cut.
 _HOLD_FRAMES, _FADE_FRAMES = 4, 8
 
 _LOOK_DEGREES = 24.0  # An eye that turns this far reads 1.
@@ -171,7 +172,7 @@ class FaceTrack:
     """The expressions of one stream, from readings that come in frame by frame ahead of the frames to show."""
 
     def __init__(self) -> None:
-        self._readings: dict[int, tuple[int, np.ndarray]] = {}
+        self._readings: dict[int, tuple[int, np.ndarray | None]] = {}
         self._resting = _RestingFace()
         self._rest: np.ndarray | None = None
         self._gaze = np.zeros(2, dtype=np.float32)
@@ -182,32 +183,32 @@ class FaceTrack:
 
     def add(self, frame_index: int, shot_id: int, reading: np.ndarray | None) -> None:
         """Take the reading of a frame, or None if its face can't be read."""
+        self._readings[frame_index] = (shot_id, reading)
         if reading is not None:
-            self._readings[frame_index] = (shot_id, reading)
             self._resting.learn_from(reading)
 
     def show(self, frame_index: int) -> np.ndarray:
         """The `(52,)` weights of `ARKIT_SHAPES` in a frame, 0..1. Call it for every frame, in order."""
-        found = self._readings.get(frame_index)
-        if found is None:
+        shot, reading = self._readings.get(frame_index, (self._shot, None))
+        new_shot, self._shot = shot != self._shot, shot
+        if reading is None:
             self._unread += 1
             if self._unread > _HOLD_FRAMES:
                 self._presence = max(0.0, self._presence - 1 / _FADE_FRAMES)
         else:
-            shot, reading = found
-            new_shot = shot != self._shot
-            self._shot, self._unread = shot, 0
+            self._unread = 0
+            anew = new_shot or self._presence == 0
             self._presence = 1.0 if new_shot else min(1.0, self._presence + 1 / _FADE_FRAMES)
             self._ease_rest()
-            self._expression = self._express(self._smooth(frame_index, shot, reading), new_shot=new_shot)
+            self._expression = self._express(self._smooth(frame_index, shot, reading), anew=anew)
         for old in [i for i in self._readings if i < frame_index - 1]:
             del self._readings[old]
         return self._expression * self._presence
 
     def _smooth(self, frame_index: int, shot: int, reading: np.ndarray) -> np.ndarray:
         """Average the noise out over the neighboring frames, without what moved in the meantime."""
-        found = [(self._readings.get(frame_index + offset), share) for offset, share in _NEIGHBORS.items()]
-        near = [(other[1], share) for other, share in found if other is not None and other[0] == shot]
+        found = [(*self._readings.get(frame_index + offset, (shot, None)), share) for offset, share in _NEIGHBORS.items()]
+        near = [(other, share) for other_shot, other, share in found if other is not None and other_shot == shot]
         others, shares = np.stack([other for other, _ in near]), np.array([[share] for _, share in near], np.float32)
         weights = shares * np.exp(-0.5 * ((others - reading) / _NOISE) ** 2)
         smooth = (weights * others).sum(axis=0) / weights.sum(axis=0)
@@ -220,7 +221,7 @@ class FaceTrack:
         assert learned is not None
         self._rest = learned if self._rest is None else self._rest + (learned - self._rest) / 30
 
-    def _express(self, reading: np.ndarray, *, new_shot: bool) -> np.ndarray:
+    def _express(self, reading: np.ndarray, *, anew: bool) -> np.ndarray:
         """The blend shapes that turn the performer's resting face into this one."""
         rest = self._rest
         assert rest is not None
@@ -249,7 +250,7 @@ class FaceTrack:
         shapes[_WIDE] = ((upper - lower) / (rest_upper - rest_lower) - 1.1) / 0.5
 
         # Eyes read as if they rolled down in a blink, so follow them slowly while the lids are low.
-        follow = 1.0 if new_shot else np.clip((opening.mean() - 0.6) / 0.3, 0.06, 1)
+        follow = 1.0 if anew else np.clip((opening.mean() - 0.6) / 0.3, 0.06, 1)
         self._gaze += (reading[_GAZE] - self._gaze) * follow
         left, up = (self._gaze - rest[_GAZE]) / _LOOK_DEGREES
         shapes[_LOOK_LEFT], shapes[_LOOK_RIGHT] = left, -left

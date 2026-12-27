@@ -119,12 +119,23 @@ def test_tongue_that_flickers_in_an_open_mouth_stays_in() -> None:
     assert shown[:60].max() == 0 and shown[70:80].min() == 1
 
 
-def test_unreadable_face_holds_its_expression_then_relaxes_and_eases_back() -> None:
+@pytest.mark.parametrize("shots", [[0] * 100, [0] * 60 + [1] * 40], ids=["within a shot", "from a cut on"])
+def test_unreadable_face_holds_its_expression_then_relaxes_and_eases_back(shots: list[int]) -> None:
     relaxed, talking = _reading(), _reading(jawOpen=0.6)
-    shown = _show([relaxed] * 40 + [talking] * 20 + [None] * 20 + [talking] * 20)["jawOpen"]
+    shown = _show([relaxed] * 40 + [talking] * 20 + [None] * 20 + [talking] * 20, shots)["jawOpen"]
     np.testing.assert_allclose(shown[60:64], shown[59])
     assert (np.diff(shown[63:72]) < 0).all() and shown[72:80].max() == 0
     assert (np.diff(shown[79:88]) > 0).all() and shown[88:].min() == pytest.approx(shown[59], abs=0.01)
+
+
+@pytest.mark.parametrize("gap", [0, 20], ids=["in a new shot", "when the face comes back"])
+def test_gaze_starts_over(gap: int) -> None:
+    # Eyes that stay in view are followed slowly while the lids are this low.
+    before, after = [_reading(lids=(0.5, 0.5), looks=(left, -8.0)) for left in (12.0, -12.0)]
+    readings, back = [_reading()] * 60 + [before] * 40 + [None] * gap + [after] * 20, 100 + gap
+    shown = _show(readings, shots=[0] * back + [0 if gap else 1] * 20)
+    assert shown["eyeLookOutLeft"][99] > 0.4 and shown["eyeLookOutLeft"][back:].max() == 0
+    np.testing.assert_allclose(shown["eyeLookInLeft"][back + 8 :], 0.5, atol=0.02)
 
 
 def test_nothing_shows_before_a_face_was_read() -> None:
