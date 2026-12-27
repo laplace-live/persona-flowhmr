@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterator, Sequence
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ _BONE = struct.Struct("<15sI3f4f64s")
 _MORPH = struct.Struct("<15sIf")
 _CAMERA = struct.Struct("<If3f3f24sIB")
 _SIGNATURE = b"Vocaloid Motion Data 0002"
+_CHUNK_FRAMES = 1024
 
 # Persona's VMD loader assumes 20 MMD units per avatar height and a pelvis
 # 56.7% of the way up. Use the same avatar scale for both files.
@@ -130,10 +132,9 @@ def write_avatar_vmd(path: Path, frames: Sequence[CanonicalPoseFrame]) -> None:
     """Write root motion, local bone rotations and the face, if the take has one, on the 30 Hz media timeline."""
     with atomic_motion_stream(path) as stream:
         stream.write(_HEADER.pack(_SIGNATURE, b"FlowHMR"))
-        count_offset = stream.tell()
+        bone_count_offset = stream.tell()
         stream.write(bytes(4))
-        count = 0
-        face_numbers, faces = [], []
+        bone_count = 0
         for number, pose in _vmd_timeline(frames):
             norms = np.linalg.norm(pose.quats_rh_xyzw, axis=1)
             if not np.all(np.isfinite(pose.hips_pos_rh)) or not np.all(np.isfinite(norms) & (norms > 1e-8)):
@@ -146,29 +147,34 @@ def write_avatar_vmd(path: Path, frames: Sequence[CanonicalPoseFrame]) -> None:
             for index, name in _BONE_FIELDS:
                 position = center if index == 0 else (0.0, 0.0, 0.0)
                 stream.write(_BONE.pack(name, number, *position, *rotations[index], _BONE_LINEAR))
-            count += len(_BONE_FIELDS)
+            bone_count += len(_BONE_FIELDS)
             if pose.face is not None:
                 if not np.all(np.isfinite(pose.face)):
                     raise ValueError("VMD requires finite face weights")
                 turn = eye_rotations(pose.face) * _MMD_QUAT_SIGNS
                 for name in _EYE_NAMES:
                     stream.write(_BONE.pack(name, number, 0.0, 0.0, 0.0, *turn, _BONE_LINEAR))
-                count += len(_EYE_NAMES)
-                face_numbers.append(number)
-                faces.append(pose.face)
-        morphs = _face_morphs(np.stack(faces)) if faces else {}
-        stream.write(struct.pack("<I", len(morphs) * len(faces)))
-        for name, weights in morphs.items():
-            for number, weight in zip(face_numbers, weights.tolist()):
-                stream.write(_MORPH.pack(name, number, weight))
+                bone_count += len(_EYE_NAMES)
+        morph_count_offset = stream.tell()
+        stream.write(bytes(4))
+        morph_count = 0
+        if frames[0].face is not None:
+            # The file has all bones before the first morph, so these take a second pass over the frames.
+            for batch in batched(_vmd_timeline(frames), _CHUNK_FRAMES):
+                morphs = _face_morphs(np.stack([pose.face for _, pose in batch]))
+                for name, weights in morphs.items():
+                    for (number, _), weight in zip(batch, weights.tolist()):
+                        stream.write(_MORPH.pack(name, number, weight))
+                morph_count += len(morphs) * len(batch)
         # Empty camera/light/shadow sections. Disable the model's default
         # foot and toe IK at frame zero so they cannot override the exported FK.
         stream.write(struct.pack("<4I", 0, 0, 0, 1))
         stream.write(struct.pack("<IBI", 0, 1, len(_IK_NAMES)))
         for name in _IK_NAMES:
             stream.write(struct.pack("<20sB", name, 0))
-        stream.seek(count_offset)
-        stream.write(struct.pack("<I", count))
+        for offset, count in ((bone_count_offset, bone_count), (morph_count_offset, morph_count)):
+            stream.seek(offset)
+            stream.write(struct.pack("<I", count))
 
 
 def _camera_keys(frames: Sequence[CanonicalPoseFrame]) -> Iterator[tuple[int, CameraPoseFrame]]:
