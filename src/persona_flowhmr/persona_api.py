@@ -7,7 +7,7 @@ Matches the exact wire protocol in `@laplace.live/persona-sdk` (`wire/envelope.t
   - VMC receiver setup: `settings.get`, `tracking.addSource` / `tracking.updateSource`, `pose.setEnabled`,
     `tracking.setEnabled` (for a face), `scene.get` + `instance.setTrackingSources`
     (`{instanceId, poseSourceId, faceSourceId}`)
-  - Live2D parameter & input leases: `param.inject` (`{entries: [{type, id, value}]}`)
+  - Live2D parameter & input leases: `param.inject` (`{entries: [{type, id, value, instanceId}]}`)
   - Stage verification: `tracking.status` & `stage.capture` (`{dataUrl, width, height}`)
 """
 
@@ -66,7 +66,6 @@ class PersonaPluginClient:
         self._stop = threading.Event()
 
         self.server_hello: dict[str, Any] | None = None
-        self.has_live2d_model: bool = True
         self.has_vrm_model: bool = True
         self.bound_vrm_instance_id: str | None = None
         self.bound_vrm_placement: dict[str, Any] | None = None
@@ -79,6 +78,8 @@ class PersonaPluginClient:
         self._pending_vrm_camera: dict[str, Any] | None = None
         self._pending_camera_pose: tuple[CameraPoseFrame, bool] | None = None
         self._last_sent_vrm_camera: dict[str, Any] | None = None
+        self._live2d_instance_id: str | None = None
+        self._last_live2d_lookup_mono: float = float("-inf")
         self.last_error: str = ""
 
     @property
@@ -297,9 +298,6 @@ class PersonaPluginClient:
                 self.vrm_placement_valid = False
             inst_res = self.call("instance.list")
             instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-            self.has_live2d_model = any(
-                it.get("kind") == "model" and it.get("format") == "live2d" for it in instances
-            )
             vrm_inst = next(
                 (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
                 None,
@@ -350,9 +348,6 @@ class PersonaPluginClient:
                     if self._placement_gen != start_gen:
                         continue
                 instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-                self.has_live2d_model = any(
-                    it.get("kind") == "model" and it.get("format") == "live2d" for it in instances
-                )
                 vrm_inst = next(
                     (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
                     None,
@@ -489,14 +484,42 @@ class PersonaPluginClient:
 
         asyncio.run_coroutine_threadsafe(_enqueue(), self._loop)
 
+    async def _find_live2d_model(self) -> None:
+        """Note which Live2D model is on stage. Of several, that's the scene's primary model, or else the first."""
+        try:
+            listed = await self._send_request_async("instance.list")
+            found = [
+                str(it["instanceId"])
+                for it in listed.get("instances", [])
+                if it.get("kind") == "model" and it.get("format") == "live2d"
+            ]
+            if len(found) > 1:
+                primary = await self._send_request_async("instance.get")
+                found.sort(key=lambda instance_id: instance_id != primary["runtime"]["instanceId"])
+            self._live2d_instance_id = found[0] if found else None
+        except Exception as exc:
+            self.last_error = str(exc)
+
     def inject_params_fire_and_forget(self, entries: list[dict[str, Any]]) -> None:
-        """Asynchronously inject `InjectEntry[]` (`param.inject`) without blocking the playout clock."""
-        if not self.is_connected or not self.has_live2d_model or self._loop is None or not entries:
+        """Asynchronously inject `InjectEntry[]` (`param.inject`) into the Live2D model on stage, if there is one.
+
+        Never blocks the playout clock. The user can load or swap models at any time, so the stage is looked at again
+        every second. Without an `instanceId`, Persona would give the values to the scene's primary model, even a VRM.
+        """
+        if not self.is_connected or self._loop is None or not entries:
+            return
+        now = time.monotonic()
+        if now - self._last_live2d_lookup_mono >= 1.0:
+            self._last_live2d_lookup_mono = now
+            asyncio.run_coroutine_threadsafe(self._find_live2d_model(), self._loop)
+        instance_id = self._live2d_instance_id
+        if instance_id is None:
             return
 
         async def _send() -> None:
             try:
-                await self._send_request_async("param.inject", {"entries": entries})
+                addressed = [{**entry, "instanceId": instance_id} for entry in entries]
+                await self._send_request_async("param.inject", {"entries": addressed})
             except Exception as exc:
                 self.last_error = str(exc)
 

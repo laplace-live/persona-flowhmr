@@ -328,7 +328,7 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="field"><label>Plugin API WebSocket URL</label><input type="text" id="plugin_api_url" data-cfg value="ws://127.0.0.1:25034" /></div>
         <div class="field"><label>Bearer Token (Settings → Developer)</label><input type="password" id="plugin_api_token" data-cfg placeholder="Paste token if enabled" /></div>
         <label class="check"><input type="checkbox" id="plugin_api_sync_camera" data-cfg checked /> Sync Stage Camera (`scene.patch -> vrmCamera`)</label>
-        <label class="check"><input type="checkbox" id="plugin_api_inject_params" data-cfg /> Also Inject Live2D Angles &amp; Face (`param.inject`)</label>
+        <label class="check"><input type="checkbox" id="plugin_api_inject_params" data-cfg /> Drive Live2D Model (`param.inject`)</label>
         <button id="applySettings" class="primary" style="width:100%;margin-top:6px;" onclick="applyConfig()">Apply Settings</button>
       </section>
     </div>

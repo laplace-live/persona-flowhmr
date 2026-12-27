@@ -8,11 +8,13 @@ import json
 import math
 import socket
 import threading
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import websockets
 
+from persona_flowhmr import persona_api
 from persona_flowhmr.paths import MOTION_STATS_PATH
 from persona_flowhmr.persona_api import PersonaPluginClient
 from persona_flowhmr.playout import PosePlayoutBuffer
@@ -107,6 +109,59 @@ def test_avatar_gets_its_face_from_vmc_where_persona_can_show_it(monkeypatch, ca
     assert binding["poseSourceId"] == "vmc-1"
     assert binding.get("faceSourceId") == ("vmc-1" if bound else None)
     assert calls.get("tracking.setEnabled") == ({"enabled": True} if bound else None)
+
+
+class _FakeStage:
+    """A client connected to an empty stage, for a test to put models on as `{instance id: format}`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.models: dict[str, str] = {}
+        self.primary, self.now, self.lookups = "", 100.0, 0
+        self._driven: set[str | None] = set()
+        self._client = PersonaPluginClient()
+        self._client._connected.set()
+        monkeypatch.setattr(self._client, "_send_request_async", self._answer)
+        monkeypatch.setattr(persona_api, "time", Mock(monotonic=lambda: self.now))
+
+    async def _answer(self, method: str, params: dict | None = None) -> dict:
+        if method == "instance.list":
+            self.lookups += 1
+            return {"instances": [{"instanceId": i, "kind": "model", "format": f} for i, f in self.models.items()]}
+        if method == "instance.get":
+            return {"runtime": {"instanceId": self.primary}}
+        assert method == "param.inject"
+        self._driven |= {entry.get("instanceId") for entry in params["entries"]}
+        return {}
+
+    async def drive(self) -> set[str | None]:
+        """Send values for two seconds, and return the models that got some in the last one."""
+        self._client._loop = asyncio.get_running_loop()
+        for tick in range(8):
+            if tick == 4:
+                self._driven.clear()
+            self._client.inject_params_fire_and_forget([{"type": "input", "id": "MouthOpen", "value": 0.5}])
+            await asyncio.sleep(0.001)
+            self.now += 0.25
+        return set(self._driven)
+
+
+@pytest.mark.parametrize(
+    ("models", "primary", "driven"),
+    [
+        ({"avatar": "vrm"}, "avatar", set()),
+        ({"avatar": "vrm", "cat": "live2d"}, "avatar", {"cat"}),
+        ({"hat": "live2d", "cat": "live2d"}, "cat", {"cat"}),
+        ({"avatar": "vrm", "cat": "live2d", "hat": "live2d"}, "avatar", {"cat"}),
+    ],
+)
+def test_values_reach_the_live2d_model_that_is_on_stage_now(monkeypatch, models, primary, driven) -> None:
+    stage = _FakeStage(monkeypatch)
+    assert asyncio.run(stage.drive()) == set()
+    stage.models, stage.primary = models, primary
+    assert asyncio.run(stage.drive()) == driven
+    stage.models = {}
+    assert asyncio.run(stage.drive()) == set()
+    assert stage.lookups == 6
 
 
 def test_persona_plugin_api_client_wire_contract(tmp_path) -> None:

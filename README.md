@@ -23,7 +23,7 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
   - Zero dependency on gated `smplh/neutral/model.npz` or `facebook/VGGT-Omega`.
 - **Dual Persona Integration:**
   - **VMC over UDP (`127.0.0.1:39539`):** Atomic OSC 1.0 `#bundle` datagrams containing `/VMC/Ext/Root/Pos`, all **52 SMPL-H body + finger humanoid bones** (`/VMC/Ext/Bone/Pos`), optionally `/VMC/Ext/Cam` (Unity camera position, quaternion, FOV) and the face (`/VMC/Ext/Blend/Val`, `/VMC/Ext/Blend/Apply`, `LeftEye`, `RightEye`), and `/VMC/Ext/OK` at constant 30 or 60 Hz (1 ms Windows timer resolution).
-  - **Persona Plugin API (`ws://127.0.0.1:25034`):** Authenticates via Bearer token, runs `session.identify`, auto-creates/enables Persona's `vmc` tracking source (`tracking.addSource`, `pose.setEnabled`, and `tracking.setEnabled` for a face), binds the primary VRM avatar (`instance.setTrackingSources`), optionally syncs dynamic 3D stage camera (`scene.patch -> vrmCamera` with single-slot in-flight coalescing), and optionally injects Live2D `FaceAngleX/Y/Z`, `ParamBodyAngleX/Y/Z` and the face (`param.inject`).
+  - **Persona Plugin API (`ws://127.0.0.1:25034`):** Authenticates via Bearer token, runs `session.identify`, auto-creates/enables Persona's `vmc` tracking source (`tracking.addSource`, `pose.setEnabled`, and `tracking.setEnabled` for a face), binds the primary VRM avatar (`instance.setTrackingSources`), optionally syncs dynamic 3D stage camera (`scene.patch -> vrmCamera` with single-slot in-flight coalescing), and optionally drives a Live2D model with `FaceAngleX/Y/Z`, `ParamBodyAngleX/Y/Z` and the face (`param.inject`).
 
 ## Latency Presets (RTX PRO 6000 Blackwell · Co-Resident with LAPLACE Persona)
 
@@ -124,7 +124,7 @@ Add `--face` to `run` or `export`, or check **Face Tracking** in the dashboard, 
 
 - **VRM avatars** take their face over VMC, which needs LAPLACE Persona 0.118 or newer. Avatars with Perfect Sync (ARKit's 52 expressions) show all of it, and others blink, speak and look around.
 - **With the Plugin API**, this app turns on **Enable Face Tracking** in Persona and becomes the avatar's face source. Persona keeps it that way afterwards, so choose your webcam or phone again when you want it back. Without the Plugin API, set both yourself under **Tracking** in Persona.
-- **Live2D models** get their face over the Plugin API only. Add `--inject-params`, or check **Also Inject Live2D Angles & Face**.
+- **Live2D models** take nothing over VMC, only over the Plugin API. Connect it and check **Drive Live2D Model** (`--plugin-api --inject-params`) to move the model's head, body and face. If several are on stage, the scene's primary model moves.
 - **The performer** should be at least 460 pixels tall in the picture for brows and gaze to follow well. Under about 300 pixels, or turned away by more than about 65°, a face can't be read. Faces of drawn characters can't be read either.
 
 ### 4. Export avatar and camera motion

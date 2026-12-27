@@ -180,7 +180,7 @@ def _add_common_engine_args(p: argparse.ArgumentParser) -> None:
         dest="plugin_api_inject_params",
         action="store_const",
         const=True,
-        help="Also inject Live2D angles, and the face if it is tracked, via `param.inject`",
+        help="Drive the Live2D model on stage via `param.inject`: its head and body angles, and its face if tracked",
     )
     p.add_argument(
         "--no-plugin-camera",

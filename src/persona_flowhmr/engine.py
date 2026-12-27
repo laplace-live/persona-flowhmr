@@ -1544,11 +1544,7 @@ class StreamingMocapEngine:
 
                 # A blink is over in a tenth of a second, so a face goes out more often.
                 inject_interval_s = 0.05 if pose.face is None else 0.03
-                if (
-                    self.config.plugin_api_inject_params
-                    and client.has_live2d_model
-                    and (now_mono - last_param_inject_mono) >= inject_interval_s
-                ):
+                if self.config.plugin_api_inject_params and (now_mono - last_param_inject_mono) >= inject_interval_s:
                     client.inject_params_fire_and_forget(pose_to_live2d_params(pose, mirror=self.config.mirror))
                     last_param_inject_mono = now_mono
 

@@ -215,12 +215,19 @@ def test_live2d_gets_faces_more_often_than_angles(monkeypatch: pytest.MonkeyPatc
     for face in (False, True):
         config = EngineConfig(preset="ultra_low", plugin_api_enabled=True, plugin_api_inject_params=True)
         instance = StreamingMocapEngine(config)
-        instance._plugin_client = Mock(is_connected=True, has_live2d_model=True)
+        instance._plugin_client = Mock(is_connected=True)
         _play(instance, monkeypatch, face=face)
         calls = instance._plugin_client.inject_params_fire_and_forget.call_args_list
         sent[face] = [{entry["id"]: entry["value"] for entry in call.args[0]} for call in calls]
     assert len(sent[True]) > 1.3 * len(sent[False]) > 0
     assert {entries["MouthOpen"] for entries in sent[True]} == {0.5} and "MouthOpen" not in sent[False][0]
+
+
+def test_live2d_is_left_alone_unless_asked_to_drive_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    instance = StreamingMocapEngine(EngineConfig(preset="ultra_low", plugin_api_enabled=True))
+    instance._plugin_client = Mock(is_connected=True)
+    _play(instance, monkeypatch, face=True)
+    instance._plugin_client.inject_params_fire_and_forget.assert_not_called()
 
 
 @pytest.mark.parametrize(("can_show_faces", "avatar"), [(True, "avatar"), (False, "avatar"), (False, None)])
