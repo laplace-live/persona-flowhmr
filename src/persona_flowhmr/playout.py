@@ -16,6 +16,13 @@ from .retarget import CanonicalPoseFrame, slerp_quat_xyzw
 _media_time = attrgetter("media_time_s")
 
 
+def _blend(a: np.ndarray | None, b: np.ndarray | None, alpha: float) -> np.ndarray | None:
+    """Linear between two frames, or what the first one has if either lacks it."""
+    if a is None or b is None:
+        return a
+    return ((1.0 - alpha) * a + alpha * b).astype(np.float32)
+
+
 @dataclass(frozen=True)
 class PlayoutSample:
     """Interpolated pose emitted on a 30 Hz or 60 Hz playout tick."""
@@ -84,20 +91,10 @@ class PosePlayoutBuffer:
 
         quats = slerp_quat_xyzw(f0.quats_rh_xyzw, f1.quats_rh_xyzw, alpha)
         hips = ((1.0 - alpha) * f0.hips_pos_rh + alpha * f1.hips_pos_rh).astype(np.float32)
-        joints = (
-            ((1.0 - alpha) * f0.joints_cam_3d + alpha * f1.joints_cam_3d).astype(np.float32)
-            if (f0.joints_cam_3d is not None and f1.joints_cam_3d is not None)
-            else f0.joints_cam_3d
-        )
         cam = (
             interpolate_camera_pose(f0.camera, f1.camera, alpha)
             if (f0.camera is not None and f1.camera is not None)
             else (f0.camera if f0.camera is not None else f1.camera)
-        )
-        face = (
-            ((1.0 - alpha) * f0.face + alpha * f1.face).astype(np.float32)
-            if (f0.face is not None and f1.face is not None)
-            else f0.face
         )
         interp_pose = CanonicalPoseFrame(
             media_time_s=target_media_time_s,
@@ -105,8 +102,8 @@ class PosePlayoutBuffer:
             frame_index=f0.frame_index if alpha < 0.5 else f1.frame_index,
             quats_rh_xyzw=quats,
             hips_pos_rh=hips,
-            joints_cam_3d=joints,
+            joints_cam_3d=_blend(f0.joints_cam_3d, f1.joints_cam_3d, alpha),
             camera=cam,
-            face=face,
+            face=_blend(f0.face, f1.face, alpha),
         )
         return PlayoutSample(pose=interp_pose, buffer_lead_ms=lead_ms, interpolated=True, underrun=False)

@@ -79,9 +79,8 @@ def crop_face(frame: np.ndarray, x: float, y: float, side: float) -> np.ndarray:
     """The square around `(x, y)`, scaled to the size that GMR takes. Pixels past the edge repeat the edge."""
     shrink = int(side // FACE_CROP_SIZE)
     if shrink > 1:  # Bilinear sampling would skip pixels, so average them first.
-        h, w = frame.shape[:2]
         left, top = max(0, int(x - side / 2) - shrink), max(0, int(y - side / 2) - shrink)
-        frame = frame[top : min(h, int(y + side / 2) + shrink), left : min(w, int(x + side / 2) + shrink)]
+        frame = frame[top : int(y + side / 2) + shrink, left : int(x + side / 2) + shrink]
         size = (frame.shape[1] // shrink, frame.shape[0] // shrink)
         frame = cv2.resize(frame[: size[1] * shrink, : size[0] * shrink], size, interpolation=cv2.INTER_AREA)
         x, y, side = (x - left) / shrink, (y - top) / shrink, side / shrink

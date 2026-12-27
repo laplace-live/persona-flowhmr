@@ -995,6 +995,7 @@ class StreamingMocapEngine:
                     prev_track_cam = track_cam
 
                     rgb_list = [s.rgb for s in batch]
+                    frame_indices = [s.frame_index for s in batch]
                     stream_resets = [s.is_stream_reset for s in batch]
                     h, w = rgb_list[0].shape[:2]
                     fov_cfg = sanitize_camera_fov_deg(self.config.camera_fov_deg)
@@ -1051,6 +1052,11 @@ class StreamingMocapEngine:
                     bboxes = yolox.detect_and_track_batch(rgb_list, reset_flags=cut_or_reset)
                     t1 = time.perf_counter()
 
+                    if keyframe_mode:
+                        kf_pos = _plan_keyframes(frame_indices, cut_or_reset, keyframes.prev_kf_idx, sam_stride)
+                    else:
+                        kf_pos = list(range(len(batch)))  # SAM looks at every frame
+
                     if track_cam:
                         assert vo_tracker is not None and vo_pool is not None
                         allow_zoom = fov_cfg <= 0.0
@@ -1093,12 +1099,6 @@ class StreamingMocapEngine:
                         vo_future = vo_pool.submit(_step_vo_batch)
 
                         if keyframe_mode:
-                            kf_pos = _plan_keyframes(
-                                [s.frame_index for s in batch],
-                                cut_or_reset,
-                                keyframes.prev_kf_idx,
-                                sam_stride,
-                            )
                             kf_tokens, kf_cam_t, kf_j3d = extractor.extract_chunk_with_camera(
                                 [rgb_list[i] for i in kf_pos],
                                 bboxes[kf_pos],
@@ -1129,12 +1129,6 @@ class StreamingMocapEngine:
                     else:
                         cam_k_pre = cam_k
                         if keyframe_mode:
-                            kf_pos = _plan_keyframes(
-                                [s.frame_index for s in batch],
-                                cut_or_reset,
-                                keyframes.prev_kf_idx,
-                                sam_stride,
-                            )
                             kf_tokens = extractor.extract_chunk(
                                 [rgb_list[i] for i in kf_pos],
                                 bboxes[kf_pos],
@@ -1146,16 +1140,14 @@ class StreamingMocapEngine:
                     t2 = time.perf_counter()
 
                     if face_reader is not None and face_track is not None:
-                        frame_indices = [s.frame_index for s in batch]
-                        seen = kf_pos if keyframe_mode else list(range(len(batch)))
                         readings = face_reader.read_batch(
                             rgb_list,
                             frame_indices,
                             shot_ids,
                             yolox.lost,
-                            keyframes=seen,
+                            keyframes=kf_pos,
                             head_points=extractor.head_points,
-                            cameras_k=cam_k_pre[seen],
+                            cameras_k=cam_k_pre[kf_pos],
                         )
                         for f_idx, shot, reading in zip(frame_indices, shot_ids, readings):
                             face_track.add(f_idx, shot, reading)
@@ -1524,13 +1516,12 @@ class StreamingMocapEngine:
                     mirror=self.config.mirror,
                     follow_movement=self.config.follow_movement,
                 )
-                extras: dict[str, Any] = {}
+                vmc_cam = None
                 if cam_pose is not None and self.config.vmc_send_camera:
-                    extras["camera"] = camera_to_vmc_transform(cam_pose, mirror=self.config.mirror)
-                if pose.face is not None:
-                    extras["expressions"] = pose_to_vmc_expressions(pose, mirror=self.config.mirror)
-                self._vmc_sender.send_pose(bones, **extras)
-                vmc_shows_face = pose.face is not None
+                    vmc_cam = camera_to_vmc_transform(cam_pose, mirror=self.config.mirror)
+                expressions = pose_to_vmc_expressions(pose, mirror=self.config.mirror)
+                self._vmc_sender.send_pose(bones, camera=vmc_cam, expressions=expressions)
+                vmc_shows_face = expressions is not None
                 self.telemetry.vmc_packets_sent = self._vmc_sender.packets_sent
             elif vmc_shows_face:
                 self._release_vmc_face(pose)

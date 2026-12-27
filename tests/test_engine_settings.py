@@ -162,7 +162,7 @@ def test_switching_playout_fps_live_keeps_a_steady_tick_cadence(
     class FakeSender:
         packets_sent = 0
 
-        def send_pose(self, bones: object) -> None:
+        def send_pose(self, bones: object, *, camera: object = None, expressions: object = None) -> None:
             sent_at.append(clock.t)
             if len(sent_at) == 60:
                 eng.config.playout_fps = new_fps

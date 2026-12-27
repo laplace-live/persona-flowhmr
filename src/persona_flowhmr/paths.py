@@ -89,7 +89,7 @@ GMR_PATH = GNM_DIR / "gmr_head.tflite"
 GNM_TO_OPENXR_PATH = GNM_DIR / "gnm_head_to_openxr.tflite"
 GNM_HEAD_PATH = GNM_DIR / "gnm_head.npz"
 GNM_OPENXR_HEAD_PATH = GNM_DIR / "gnm_openxr_head.npz"
-# The optional face networks.
+# The optional face networks, in the order in which `GmrLite` takes them.
 FACE_FILES = (GMR_PATH, GNM_TO_OPENXR_PATH, GNM_HEAD_PATH, GNM_OPENXR_HEAD_PATH)
 
 _BOOTSTRAPPED = False

@@ -16,6 +16,7 @@ from persona_flowhmr.face import ARKIT_SHAPES, READING_SIZE
 from persona_flowhmr.perception import Sam3DStreamExtractor
 from persona_flowhmr.retarget import CanonicalPoseFrame
 from persona_flowhmr.sources import SampledFrame
+from test_full_video_engine import fake_networks
 
 FRAMES, TALKING = 70, range(45, 55)
 JAW = ARKIT_SHAPES.index("jawOpen")
@@ -71,22 +72,7 @@ def make_engine(monkeypatch, tmp_path):
         source = Mock()
         source.read_next.side_effect = [*samples, None]
         monkeypatch.setattr(engine, "VideoFileSource", Mock(return_value=source))
-
-        def detect(rgb, **_):
-            instance._yolox.lost = np.zeros(len(rgb), dtype=bool)
-            return np.tile(np.float32([1, 1, 31, 31]), (len(rgb), 1))
-
-        instance._yolox = Mock(yolo_stride=1)
-        instance._yolox.detect_and_track_batch.side_effect = detect
-        instance._solver = Mock(last_solve_ms=0.0)
-        instance._solver.solve_window.side_effect = lambda tokens, indices, **_: np.zeros((len(indices), 491))
-        instance._decoder = Mock()
-        instance._decoder.decode_window.side_effect = lambda window: {
-            "quats_rh_xyzw": np.tile([0, 0, 0, 1.0], (len(window), 52, 1)),
-            "ljp_cam": np.zeros((len(window), 52, 3)),
-            "srp_y_cam": np.ones(len(window)),
-            "srv_xz_cam": np.zeros((len(window), 2)),
-        }
+        fake_networks(instance)
         instance._face_reader = _FakeReader() if instance.config.face_enabled else None
         monkeypatch.setattr(instance, "_ensure_models_loaded", lambda: (_FakeSam(), "sam3d"))
         return instance

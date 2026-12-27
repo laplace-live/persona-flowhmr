@@ -615,7 +615,7 @@ def test_playout_worker_recovers_slipped_latency_when_buffer_headroom_returns(mo
     class FakeSender:
         packets_sent = 0
 
-        def send_pose(self, bones: object) -> None:
+        def send_pose(self, bones: object, *, camera: object = None, expressions: object = None) -> None:
             self.packets_sent += 1
             latencies_ms.append(eng.telemetry.measured_latency_ms)
             if self.packets_sent == 80:

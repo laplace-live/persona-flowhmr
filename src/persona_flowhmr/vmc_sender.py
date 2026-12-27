@@ -37,44 +37,20 @@ def encode_osc_string(value: str) -> bytes:
     return raw + (b"\x00" * pad)
 
 
-_TAGS_POS7 = encode_osc_string(",sfffffff")
-_TAGS_CAM8 = encode_osc_string(",sffffffff")
-_TAGS_WEIGHT = encode_osc_string(",sf")
-
-
 def _bundle_element(msg: bytes) -> bytes:
     """Prefix an OSC message with its big-endian byte size, as stored inside a `#bundle`."""
     return _SIZE.pack(len(msg)) + msg
 
 
 @functools.cache
-def _bone_element_head(name: str) -> bytes:
-    """Size prefix + `/VMC/Ext/Bone/Pos ,sfffffff <name>`: everything before a bone's 7 floats."""
-    head = encode_osc_string("/VMC/Ext/Bone/Pos") + _TAGS_POS7 + encode_osc_string(name)
-    return _SIZE.pack(len(head) + _POS7.size) + head
-
-
-@functools.cache
-def _cam_element_head(name: str) -> bytes:
-    """Size prefix + `/VMC/Ext/Cam ,sffffffff <name>`: everything before a camera's 8 floats."""
-    head = encode_osc_string("/VMC/Ext/Cam") + _TAGS_CAM8 + encode_osc_string(name)
-    return _SIZE.pack(len(head) + _CAM8.size) + head
-
-
-@functools.cache
-def _expression_element_head(name: str) -> bytes:
-    """Size prefix + `/VMC/Ext/Blend/Val ,sf <name>`: everything before an expression's weight."""
-    head = encode_osc_string("/VMC/Ext/Blend/Val") + _TAGS_WEIGHT + encode_osc_string(name)
-    return _SIZE.pack(len(head) + _WEIGHT.size) + head
+def _element_head(address: str, name: str, floats: struct.Struct) -> bytes:
+    """Size prefix + `<address> ,sf... <name>`: everything in a bundle element before its packed `floats`."""
+    head = encode_osc_string(address) + encode_osc_string(",s" + "f" * (floats.size // 4)) + encode_osc_string(name)
+    return _SIZE.pack(len(head) + floats.size) + head
 
 
 # Identity root transform and `/VMC/Ext/OK` status (`loaded=1, calibrated=3, tracking=1`) never change.
-_ROOT_ELEMENT = _bundle_element(
-    encode_osc_string("/VMC/Ext/Root/Pos")
-    + _TAGS_POS7
-    + encode_osc_string("root")
-    + _POS7.pack(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-)
+_ROOT_ELEMENT = _element_head("/VMC/Ext/Root/Pos", "root", _POS7) + _POS7.pack(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
 _OK_HEAD = encode_osc_string("/VMC/Ext/OK") + encode_osc_string(",iii")
 _OK_ELEMENT = _bundle_element(_OK_HEAD + struct.pack(">3i", 1, 3, 1))
 # With `loaded=0`, a receiver lets go of the face and has the avatar blink by itself again.
@@ -92,15 +68,15 @@ def encode_vmc_bundle(
     """Pack root, all humanoid bones, optional `/VMC/Ext/Cam` and expressions, and `/VMC/Ext/OK` into one OSC `#bundle`."""
     parts = [_BUNDLE_HEADER, _ROOT_ELEMENT]
     for name, pos, quat in bones:
-        parts.append(_bone_element_head(name))
+        parts.append(_element_head("/VMC/Ext/Bone/Pos", name, _POS7))
         parts.append(_POS7.pack(*pos, *quat))
     if camera is not None:
         cam_name, cam_pos, cam_quat, cam_fov = camera
-        parts.append(_cam_element_head(cam_name))
+        parts.append(_element_head("/VMC/Ext/Cam", cam_name, _CAM8))
         parts.append(_CAM8.pack(*cam_pos, *cam_quat, cam_fov))
     if expressions is not None:
         for name, weight in expressions:
-            parts.append(_expression_element_head(name))
+            parts.append(_element_head("/VMC/Ext/Blend/Val", name, _WEIGHT))
             parts.append(_WEIGHT.pack(weight))
         parts.append(_APPLY_ELEMENT)
     parts.append(_GONE_ELEMENT if release_face else _OK_ELEMENT)

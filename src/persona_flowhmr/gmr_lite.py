@@ -387,11 +387,12 @@ class ArkitShapes(nn.Module):
         for shape, source in _ONE_PER_SIDE.items():
             parts |= {shape + "Left": (source + "_l",), shape + "Right": (source + "_r",)}
         sources = {shape: [_OPENXR_SHAPES.index(name) for name in names] for shape, names in parts.items()}
-        known = np.array([shape.startswith(_FROM_MAPPER) for shape in sources])
+        from_mapper = [shape for shape in sources if shape.startswith(_FROM_MAPPER)]
+        known = np.array([shape in from_mapper for shape in sources])
 
         self.mapper = ShapeMapper(mapper_path)
-        to_known = torch.zeros(len(_OPENXR_SHAPES), int(known.sum()))
-        for column, shape in enumerate(shape for shape in sources if shape.startswith(_FROM_MAPPER)):
+        to_known = torch.zeros(len(_OPENXR_SHAPES), len(from_mapper))
+        for column, shape in enumerate(from_mapper):
             to_known[sources[shape], column] = 1 / len(sources[shape])
         self.register_buffer("to_known", to_known)
 
@@ -405,7 +406,7 @@ class ArkitShapes(nn.Module):
         self.fit = ShapeFit(head["expression_basis"][:, points] * mm, moves * mm, known, _PRICE * prices)
 
         # The known shapes come first, then the fitted ones and a 0 for those that aren't told here.
-        columns = [shape for flag in (True, False) for shape, is_known in zip(sources, known) if is_known == flag]
+        columns = from_mapper + [shape for shape in sources if shape not in from_mapper]
         told = [shape if not shape.startswith(("eyeBlink", "eyeWide")) else None for shape in columns]
         places = [told.index(shape) if shape in told else len(told) for shape in ARKIT_SHAPES]
         self.register_buffer("places", torch.tensor(places))

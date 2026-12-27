@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 from . import __version__
 
 
+def _models(listed: Any, model_format: str) -> list[dict[str, Any]]:
+    """The models of one format on stage, in an answer to `instance.list`."""
+    instances = listed.get("instances", []) if isinstance(listed, dict) else []
+    return [it for it in instances if it.get("kind") == "model" and it.get("format") == model_format]
+
+
 class PersonaPluginError(RuntimeError):
     """Error returned by the LAPLACE Persona Plugin API (`kind == 'error'`)."""
 
@@ -296,12 +302,7 @@ class PersonaPluginClient:
                 start_gen = self._placement_gen
                 self.bound_vrm_placement = None
                 self.vrm_placement_valid = False
-            inst_res = self.call("instance.list")
-            instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-            vrm_inst = next(
-                (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
-                None,
-            )
+            vrm_inst = next(iter(_models(self.call("instance.list"), "vrm")), None)
             self.has_vrm_model = vrm_inst is not None
             if vrm_inst is not None:
                 bound_instance_id = str(vrm_inst["instanceId"])
@@ -347,11 +348,7 @@ class PersonaPluginClient:
                 with self._placement_lock:
                     if self._placement_gen != start_gen:
                         continue
-                instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-                vrm_inst = next(
-                    (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
-                    None,
-                )
+                vrm_inst = next(iter(_models(inst_res, "vrm")), None)
                 self.has_vrm_model = vrm_inst is not None
                 if vrm_inst is None:
                     with self._placement_lock:
@@ -488,11 +485,7 @@ class PersonaPluginClient:
         """Note which Live2D model is on stage. Of several, that's the scene's primary model, or else the first."""
         try:
             listed = await self._send_request_async("instance.list")
-            found = [
-                str(it["instanceId"])
-                for it in listed.get("instances", [])
-                if it.get("kind") == "model" and it.get("format") == "live2d"
-            ]
+            found = [str(it["instanceId"]) for it in _models(listed, "live2d")]
             if len(found) > 1:
                 primary = await self._send_request_async("instance.get")
                 found.sort(key=lambda instance_id: instance_id != primary["runtime"]["instanceId"])

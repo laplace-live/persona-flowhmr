@@ -1,5 +1,3 @@
-import json
-import struct
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +13,8 @@ from persona_flowhmr.face import ARKIT_SHAPES
 from persona_flowhmr.motion_export import MotionRecording
 from persona_flowhmr.retarget import CanonicalPoseFrame
 from persona_flowhmr.sources import SampledFrame
+from test_full_video_engine import fake_networks
+from test_motion_vrma import _read
 
 
 def _frame(i: int) -> CanonicalPoseFrame:
@@ -218,12 +218,6 @@ def test_cli_exports_all_tracks_from_one_solve(source_file, tmp_path, inference)
     assert int.from_bytes(data[50:54], "little") == 0 and int.from_bytes(data[58:62], "little") == 5
 
 
-def _expressions(vrma: Path) -> dict[str, dict]:
-    raw = vrma.read_bytes()
-    (length,) = struct.unpack_from("<I", raw, 12)
-    return json.loads(raw[20 : 20 + length])["extensions"]["VRMC_vrm_animation"].get("expressions", {})
-
-
 @pytest.mark.parametrize(
     ("flags", "kind"), [([], None), (["--face"], "preset"), (["--face", "--perfect-sync"], "custom")]
 )
@@ -239,7 +233,8 @@ def test_cli_exports_the_face_on_request(source_file, tmp_path, inference, flags
     inference.return_value.record_video.side_effect = record_video
     path = tmp_path / "take.vrma"
     assert cli.main(["export", "--video", str(source_file), "--avatar", str(path), *flags]) == 0
-    assert list(_expressions(path)) == ([kind] if kind else [])
+    doc, _, _ = _read(path)
+    assert list(doc["extensions"]["VRMC_vrm_animation"].get("expressions", {})) == ([kind] if kind else [])
 
 
 def test_offline_engine_flushes_last_partial_window_on_eof(source_file, tmp_path, monkeypatch):
@@ -254,17 +249,7 @@ def test_offline_engine_flushes_last_partial_window_on_eof(source_file, tmp_path
     monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: False)
 
     def load_models(instance):
-        instance._yolox = Mock(yolo_stride=1)
-        instance._yolox.detect_and_track_batch.side_effect = lambda rgb, **_: np.tile([1, 1, 31, 31], (len(rgb), 1))
-        instance._solver = Mock(last_solve_ms=0.0)
-        instance._solver.solve_window.side_effect = lambda tokens, indices, **_: np.zeros((len(indices), 491))
-        instance._decoder = Mock()
-        instance._decoder.decode_window.side_effect = lambda indices: {
-            "quats_rh_xyzw": np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (len(indices), 52, 1)),
-            "ljp_cam": np.zeros((len(indices), 52, 3)),
-            "srp_y_cam": np.ones(len(indices)),
-            "srv_xz_cam": np.zeros((len(indices), 2)),
-        }
+        fake_networks(instance)
         return engine.ReplayTokenExtractor(), "replay"
 
     monkeypatch.setattr(engine.StreamingMocapEngine, "_ensure_models_loaded", load_models)
@@ -272,9 +257,7 @@ def test_offline_engine_flushes_last_partial_window_on_eof(source_file, tmp_path
     assert cli.main(["export", "--video", str(source_file), "--avatar", str(path), "--no-camera-track"]) == 0
     open_source.assert_called_once_with(str(source_file), loop=False, realtime=False, target_fps=30)
     source.close.assert_called_once()
-    raw = path.read_bytes()
-    (length,) = struct.unpack_from("<I", raw, 12)
-    doc = json.loads(raw[20 : 20 + length])
+    doc, _, _ = _read(path)
     time = doc["accessors"][doc["animations"][0]["samplers"][0]["input"]]
     assert time["count"] == 5
     assert time["max"][0] == pytest.approx(4 / 30)
