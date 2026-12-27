@@ -4,7 +4,7 @@ External single-camera buffered live mocap & dynamic 6-DoF camera bridge for **L
 
 ## Project Structure
 
-- `pyproject.toml`: `uv` project config (Python 3.10–3.12, `pytorch-cu128`, `ruff`, `pytest`)
+- `pyproject.toml`: `uv` project config (Python 3.12, `pytorch-cu130`, `ruff`, `pytest`)
 - `src/persona_flowhmr/`:
   - `cli.py`: `persona-flowhmr` CLI (`serve`, `run`, `setup`, `status`)
   - `web_ui.py`: FastAPI control dashboard & live/synced MJPEG preview endpoints

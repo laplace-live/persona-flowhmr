@@ -40,7 +40,7 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
 | RAM | 16 GB | 32 GB |
 | Free disk space | 20 GB | 20 GB on an SSD |
 | OS | Windows 10 | Windows 11 (tested) |
-| NVIDIA driver | [572.61](https://www.nvidia.com/en-us/drivers/) | Latest |
+| NVIDIA driver | [580](https://www.nvidia.com/en-us/drivers/) | Latest |
 
 - The minimum runs `low` and `ultra_low`, as long as LAPLACE Persona takes no more than about 20% of the GPU (see the [chart](#settings-chart)). The recommended GPUs run every preset next to Persona on a 4K display at 120 Hz.
 - Live tracking needs an NVIDIA GPU: other GPUs can't run the networks, and a CPU is far too slow. A laptop GPU is slower than the desktop card of the same name.
@@ -68,7 +68,7 @@ Load is the share of time the tracking worker is busy. At 100% it can't keep up 
 
 ## Setup (`uv` · Git Bash)
 
-Managed with **[uv](https://docs.astral.sh/uv/)** (`pyproject.toml` + `uv.lock`, including explicit CUDA 12.8 `pytorch-cu128` wheel routing and `triton-windows`).
+Managed with **[uv](https://docs.astral.sh/uv/)** (`pyproject.toml` + `uv.lock`, including explicit CUDA 13.0 `pytorch-cu130` wheel routing and `triton-windows`).
 
 1. Sync the locked environment and check GPU / checkpoint status:
    ```bash

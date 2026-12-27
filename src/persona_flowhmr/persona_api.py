@@ -224,7 +224,7 @@ class PersonaPluginClient:
         try:
             await self._ws.send(json.dumps(frame))
             return await asyncio.wait_for(fut, timeout=max(0.05, float(timeout_s)))
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise TimeoutError(f"Plugin API request {method!r} timed out after {timeout_s:.2f}s") from exc
         finally:
             self._pending.pop(req_id, None)
