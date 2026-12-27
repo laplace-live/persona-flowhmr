@@ -10,10 +10,11 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
 - **Dynamic 6-DoF Camera Tracking (`--camera-tracking` / `--no-camera-tracking`):**
   - Restores real/video camera distance, azimuth, elevation, roll, target, and vertical FOV (`--camera-fov` calibrated lens FOV or auto intrinsics with within-shot optical zoom tracking) in real time without `VGGT-Omega` by fusing `SAM 3D Body` `PerspectiveHead` metric depth + 3D joint Kabsch alignment with background optical-flow visual odometry (`camera_R`).
   - Automatically detects hard multi-camera shot cuts (<0.15 ms/frame) and handles live webcam device switches, clamping sliding-window context to the active shot, anchoring world avatar heading across cuts, and snapping 60 Hz camera playout cleanly without swooping.
-- **RTX PRO 6000 Blackwell Accelerated (`triton-windows` + `torch.compile`):**
-  - Batched BF16 `YOLOX-L` (`416x416` stride-2 with linear bbox interpolation, ~1.3 ms/frame) + loop-aware online `ByteTrack` stabilizer.
-  - Compiled BF16 `SAM 3D Body Lite` with GPU ray-conditioning, keypoints-only MHR fast path, configurable decoder depth (`3`/`4`/`6` layers), and `hand_mode` (`off` in-distribution neutral hands ~6.5 ms/frame effective, `fast` 2-layer hands, or `full` 6-layer hands).
-  - Compiled TF32 `FlowHMR` 460M MMDiT sliding-window Euler ODE solver (~28–40 ms @ 4–6 steps) with algebraically phase-locked batching (`0` idle cadence stalls across infinite video loops), antipodal SLERP overlap crossfading, and continuous `srv_xz` horizontal root velocity integration.
+- **NVIDIA GPU Accelerated (`triton-windows` + `torch.compile` + CUDA graphs):**
+  - Records each network's GPU work once as a CUDA graph and relaunches it with a single call, so the GPU never waits for Python between kernels.
+  - Batched FP16 `YOLOX-L` (`416x416` stride-2 with linear bbox interpolation, ~0.9 ms/frame) + loop-aware online `ByteTrack` stabilizer.
+  - `SAM 3D Body Lite` with FP16 matrix products on a float32 token stream, an MHR rig cut down to its 70 keypoints, configurable decoder depth (`3`/`4`/`6` layers), and `hand_mode` (`off` in-distribution neutral hands ~3.4 ms/frame effective, `fast` 2-layer hands, or `full` 6-layer hands).
+  - FP16 `FlowHMR` 460M MMDiT sliding-window Euler ODE solver that computes the SAM context once per window (~10–15 ms @ 4–6 steps), with algebraically phase-locked batching (`0` idle cadence stalls across infinite video loops), antipodal SLERP overlap crossfading, and continuous `srv_xz` horizontal root velocity integration.
   - Zero dependency on gated `smplh/neutral/model.npz` or `facebook/VGGT-Omega`.
 - **Dual Persona Integration:**
   - **VMC over UDP (`127.0.0.1:39539`):** Atomic OSC 1.0 `#bundle` datagrams containing `/VMC/Ext/Root/Pos`, all **52 SMPL-H body + finger humanoid bones** (`/VMC/Ext/Bone/Pos`), optionally `/VMC/Ext/Cam` (Unity camera position, quaternion, FOV), and `/VMC/Ext/OK` at constant 30 or 60 Hz (1 ms Windows timer resolution).
@@ -28,6 +29,42 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
 | `balanced` | `48 + 12 + 4 + 6 = 70` | `6` | Stride 3 · 4-Layer Body + 2-Layer Fast Hands | **~1.45 s** |
 | `high` | `60 + 15 + 6 + 10 = 91` | `10` | Stride 5 · Full 6-Layer Body + Hands | **~2.15 s** |
 | `max` | `60 + 20 + 8 + 28 = 116` | `16` | Stride 5 · Full 6-Layer Body + Hands | **~3.20 s** |
+
+## System Requirements
+
+| | Minimum | Recommended |
+| --- | --- | --- |
+| GPU *(estimates)* | NVIDIA RTX 4060 Ti or RTX 5060 | NVIDIA RTX 4070 Ti Super, RTX 5070 Ti or faster |
+| GPU memory | 8 GB | 12 GB or more |
+| CPU | 4 fast cores | 6 or more fast cores |
+| RAM | 16 GB | 32 GB |
+| Free disk space | 20 GB | 20 GB on an SSD |
+| OS | Windows 10 | Windows 11 (tested) |
+| NVIDIA driver | [572.61](https://docs.nvidia.com/cuda/archive/12.8.2/index.html) | Latest |
+
+- The minimum runs `low` and `ultra_low`, as long as LAPLACE Persona takes no more than about 20% of the GPU (see the [chart](#settings-chart)). The recommended GPUs run every preset next to Persona on a 4K display at 120 Hz.
+- Only NVIDIA GPUs work, because the networks need CUDA. A laptop GPU is slower than the desktop card of the same name.
+- Tracking takes 4–5 GB of GPU memory and about 2 CPU cores. Persona takes about 2 GB of GPU memory on top.
+
+### Settings Chart
+
+Load is the share of time the tracking worker is busy. At 100% it can't keep up and the motion stutters.
+
+| Settings | Latency | RTX PRO 6000 Blackwell *(measured)* | RTX 4070 Ti Super, 5070 Ti *(estimate)* | RTX 4070, 5070 *(estimate)* | RTX 4060 Ti, 5060 *(estimate)* |
+| --- | --- | --- | --- | --- | --- |
+| `ultra_low` | 0.81 s | 23% | 40% | 52% | 73% |
+| `ultra_low` + `fast` hands | 0.81 s | 35% | 67% | 91% | Too slow |
+| `ultra_low` + `full` hands + YOLOX `640` | 0.81 s | 36% | 70% | 97% | Too slow |
+| `low` *(default)* | 1.06 s | 20% | 37% | 51% | 75% |
+| `low` without camera tracking | 1.06 s | 17% | 35% | 49% | 74% |
+| `low` + `fast` hands | 1.06 s | 27% | 55% | 76% | Too slow |
+| `low` + `full` hands + YOLOX `640` | 1.06 s | 35% | 73% | Too slow | Too slow |
+| `balanced` | 1.46 s | 25% | 46% | 68% | Too slow |
+| `high` | 2.16 s | 27% | 52% | 75% | Too slow |
+| `max` | 3.21 s | 25% | 47% | 70% | Too slow |
+
+- **How it was measured:** 1080p video at 30 fps, 60 fps output and camera tracking on, on a PC with a Ryzen 9 9950X3D. The estimates come from the same PC, with enough extra work in every network to match the smaller card's compute.
+- **LAPLACE Persona on the same GPU:** add Persona's own share to the load. On a 4K display at 120 Hz it took 7% of the RTX PRO 6000, which would be about 30% of an RTX 4070 or 45% of an RTX 5060. A lower resolution or frame rate shrinks it.
 
 ## Setup (`uv` · Git Bash)
 

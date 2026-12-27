@@ -578,7 +578,7 @@ class StreamingMocapEngine:
         preset = cfg.get_preset()
 
         if self._yolox is None:
-            self._yolox = BatchedYoloxTracker(ckpt_path=YOLOX_CKPT_PATH, device=device)
+            self._yolox = BatchedYoloxTracker(ckpt_path=YOLOX_CKPT_PATH, device=device, use_compile=cfg.torch_compile)
         self._yolox.configure(test_size=cfg.effective_yolo_size(), yolo_stride=cfg.yolo_stride)
 
         if self._solver is None:
@@ -924,10 +924,10 @@ class StreamingMocapEngine:
 
             # Pre-compile SAM 3D Body + MMDiT static shapes before buffering starts so live windows
             # never pay Dynamo/Triton compilation latency mid-stream.
-            yolox.warmup(max(1, (kf_chunk * sam_stride + yolox.yolo_stride) // yolox.yolo_stride))
+            yolox.warmup(kf_chunk * sam_stride)
             if is_sam:
-                extractor.warmup(include_camera=bool(self.config.camera_tracking_enabled))
-            self._solver.warmup(preset.window_frames, steps=2)
+                extractor.warmup()
+            self._solver.warmup(preset.window_frames, steps=preset.ode_steps)
             if self._stop_event.is_set():
                 warmup_done_event.set()
                 return

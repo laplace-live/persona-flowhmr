@@ -13,9 +13,13 @@ External single-camera buffered live mocap & dynamic 6-DoF camera bridge for **L
   - `setup_models.py`: Atomic ModelScope checkpoint downloader & status checker
   - `engine.py`: Multi-threaded `StreamingMocapEngine` (capture / GPU / playout)
   - `sources.py`: 30.0 Hz `CameraSource`, `VideoFileSource`, `PreviewRingBuffer`
-  - `perception.py`: Batched BF16 `YOLOX-L` + ByteTrack & compiled `SAM 3D Body Lite`
+  - `perception.py`: Batched FP16 `YOLOX-L` + ByteTrack & `SAM 3D Body Lite` crops, batching, and hand boxes
+  - `sam_lite.py`: `SAM 3D Body` as fixed-shape GPU work (person crops in, conditioning tokens out)
+  - `mhr_rig.py`: MHR body rig cut down to the 70 keypoints the SAM decoder reads back
   - `camera_tracker.py`: `ShotCutDetector`, `BackgroundVisualOdometry`, `StreamingCameraSolver`
-  - `solver.py`: Compiled TF32 `FlowHMRWindowSolver` (MMDiT Euler ODE)
+  - `solver.py`: `FlowHMRWindowSolver` (checkpoint loading, per-frame noise, one MMDiT Euler ODE solve per window)
+  - `mmdit_lite.py`: FlowHMR MMDiT that computes the SAM context once per window instead of once per ODE step
+  - `cuda_graph.py`: `torch.compile` + CUDA graph replay for the GPU stages (`--no-compile` turns both off)
   - `stitcher.py`: `MotionLatentDecoder`, SLERP overlap crossfade, root & camera commit
   - `playout.py`: `PosePlayoutBuffer` (30/60 Hz pose & cut-aware camera interpolation)
   - `retarget.py`: SMPL-H 52-bone VMC retargeting & Live2D parameter mapping
