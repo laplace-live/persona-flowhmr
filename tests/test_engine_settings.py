@@ -45,6 +45,12 @@ def test_cli_flags_overlay_saved_settings_without_dropping_unflagged_fields() ->
     assert cfg.video_path == str(DEFAULT_DEMO_VIDEO)
 
 
+@pytest.mark.parametrize(("flags", "saved", "expected"), [([], True, True), (["--no-face"], True, False), (["--face"], False, True)])
+def test_face_flags(flags: list[str], saved: bool, expected: bool) -> None:
+    assert not EngineConfig().face_enabled
+    assert cli._config_from_args(_parse_engine_flags(flags), base=EngineConfig(face_enabled=saved)).face_enabled == expected
+
+
 def test_live_settings_act_only_on_changed_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = StreamingMocapEngine(EngineConfig(), settings_path=tmp_path / "settings.json")
     actions: list[str] = []
@@ -154,9 +160,9 @@ def test_switching_playout_fps_live_keeps_a_steady_tick_cadence(
     sent_at: list[float] = []
 
     class FakeSender:
-        packets_sent = 0
+        host, port, packets_sent = eng.config.vmc_host, eng.config.vmc_port, 0
 
-        def send_pose(self, bones: object) -> None:
+        def send_pose(self, bones: object, *, camera: object = None, expressions: object = None) -> None:
             sent_at.append(clock.t)
             if len(sent_at) == 60:
                 eng.config.playout_fps = new_fps

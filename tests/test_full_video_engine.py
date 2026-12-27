@@ -13,16 +13,15 @@ from persona_flowhmr.config import EngineConfig
 from persona_flowhmr.sources import SampledFrame
 
 
-@pytest.fixture
-def video_engine(monkeypatch, tmp_path):
-    path = tmp_path / "dancer.mp4"
-    path.touch()
-    instance = engine.StreamingMocapEngine(
-        EngineConfig(video_path=str(path), loop_video=True, camera_tracking_enabled=False)
-    )
-    monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: False)
+def fake_networks(instance: engine.StreamingMocapEngine) -> None:
+    """Stand in for the detector, FlowHMR and its decoder: one person who is always in view and stands still."""
+
+    def detect(rgb, **_):
+        instance._yolox.lost = np.zeros(len(rgb), dtype=bool)
+        return np.tile(np.float32([1, 1, 31, 31]), (len(rgb), 1))
+
     instance._yolox = Mock(yolo_stride=1)
-    instance._yolox.detect_and_track_batch.side_effect = lambda rgb, **_: np.tile([1, 1, 31, 31], (len(rgb), 1))
+    instance._yolox.detect_and_track_batch.side_effect = detect
     instance._solver = Mock(last_solve_ms=0.0)
     instance._solver.solve_window.side_effect = lambda tokens, indices, **_: np.zeros((len(indices), 491))
     instance._decoder = Mock()
@@ -32,6 +31,17 @@ def video_engine(monkeypatch, tmp_path):
         "srp_y_cam": np.ones(len(window)),
         "srv_xz_cam": np.zeros((len(window), 2)),
     }
+
+
+@pytest.fixture
+def video_engine(monkeypatch, tmp_path):
+    path = tmp_path / "dancer.mp4"
+    path.touch()
+    instance = engine.StreamingMocapEngine(
+        EngineConfig(video_path=str(path), loop_video=True, camera_tracking_enabled=False)
+    )
+    monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: False)
+    fake_networks(instance)
     monkeypatch.setattr(instance, "_ensure_models_loaded", lambda: (engine.ReplayTokenExtractor(), "replay"))
     yield instance
     instance.stop()

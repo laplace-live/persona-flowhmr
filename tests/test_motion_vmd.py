@@ -1,11 +1,15 @@
 import struct
+import weakref
+from collections.abc import Sequence
 from dataclasses import replace
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from persona_flowhmr import motion_vmd
 from persona_flowhmr.camera_tracker import CameraPoseFrame
+from persona_flowhmr.face import ARKIT_SHAPES, vrm_expressions
 from persona_flowhmr.motion_vmd import write_avatar_vmd, write_camera_vmd
 from persona_flowhmr.retarget import CanonicalPoseFrame
 
@@ -60,6 +64,70 @@ def test_avatar_vmd_can_be_decoded_as_mmd_fk(tmp_path):
     assert struct.unpack_from("<5IIBI", data, end) == (0, 0, 0, 0, 1, 0, 1, 4)
     toggles = {_name(name): state for name, state in struct.iter_unpack("<20sB", data[end + 29 :])}
     assert toggles == {"左足ＩＫ": 0, "右足ＩＫ": 0, "左つま先ＩＫ": 0, "右つま先ＩＫ": 0}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 1024])
+def test_avatar_vmd_face(tmp_path, monkeypatch, chunk_size):
+    monkeypatch.setattr(motion_vmd, "_CHUNK_FRAMES", chunk_size)
+    faces = np.random.default_rng(0).random((3, 52)).astype(np.float32)
+    faces[0] = 0
+    faces[0, [ARKIT_SHAPES.index(name) for name in ("eyeLookOutLeft", "eyeLookInRight")]] = 1
+    path = tmp_path / "face.vmd"
+    poses = [replace(_pose(), media_time_s=4 + i / 30, face=face) for i, face in enumerate(faces)]
+    write_avatar_vmd(path, poses)
+    data = path.read_bytes()
+    (bones,) = struct.unpack_from("<I", data, 50)
+    assert bones == 3 * 53
+    end = 54 + bones * 111
+    eyes = {}
+    for name, number, *values, _ in struct.iter_unpack("<15sI7f64s", data[54:end]):
+        if _name(name) in ("左目", "右目"):
+            eyes[_name(name), number] = Rotation.from_quat(np.array(values[3:]) * [-1, -1, 1, 1]).as_euler("YXZ", degrees=True)
+    np.testing.assert_allclose((eyes["左目", 0], eyes["右目", 0]), [(10, 0, 0)] * 2, atol=1e-4)
+
+    (count,) = struct.unpack_from("<I", data, end)
+    keys = struct.iter_unpack("<15sIf", data[end + 4 : end + 4 + count * 23])
+    morphs = {(_name(name), number): weight for name, number, weight in keys}
+    assert count == len(morphs) == 3 * 7
+    expected = vrm_expressions(faces)
+    for i in range(3):
+        for name, vowel in (("あ", "aa"), ("い", "ih"), ("う", "ou"), ("お", "oh")):
+            assert morphs[name, i] == pytest.approx(expected[vowel][i])
+        # Models add these up.
+        for name, eye in (("ウィンク２", "blinkLeft"), ("ｳｨﾝｸ２右", "blinkRight")):
+            assert morphs[name, i] >= 0 and morphs["まばたき", i] + morphs[name, i] == pytest.approx(expected[eye][i])
+        assert min(morphs["ウィンク２", i], morphs["ｳｨﾝｸ２右", i]) == 0
+    assert struct.unpack_from("<4IIBI", data, end + 4 + count * 23) == (0, 0, 0, 1, 0, 1, 4)
+
+
+class _TakeOnDisk(Sequence):
+    """Reads each frame when it is asked for, and counts how many of the faces are in memory at a time."""
+
+    def __init__(self, length):
+        self.length, self.now, self.most = length, 0, 0
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+        if index >= self.length:
+            raise IndexError(index)
+        face = np.full(52, index / self.length, np.float32)
+        self.now += 1
+        self.most = max(self.most, self.now)
+        weakref.finalize(face, self._let_go)
+        return replace(_pose(), media_time_s=index / 30, face=face)
+
+    def _let_go(self):
+        self.now -= 1
+
+
+def test_avatar_vmd_of_a_longer_take_needs_no_more_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(motion_vmd, "_CHUNK_FRAMES", 4)
+    takes = [_TakeOnDisk(length) for length in (40, 80)]
+    for take in takes:
+        write_avatar_vmd(tmp_path / "take.vmd", take)
+    assert takes[0].most == takes[1].most < 40
 
 
 def _camera():

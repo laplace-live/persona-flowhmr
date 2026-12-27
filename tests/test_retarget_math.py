@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
+from persona_flowhmr.face import ARKIT_SHAPES
 from persona_flowhmr.paths import MOTION_STATS_PATH, bootstrap_runtime
 from persona_flowhmr.retarget import (
     CanonicalPoseFrame,
@@ -100,6 +102,51 @@ def test_arm_raise_pitch_yaw_and_travel_in_both_mirror_modes() -> None:
     params_u = {p["id"]: p["value"] for p in pose_to_live2d_params(pose, mirror=False)}
     params_m = {p["id"]: p["value"] for p in pose_to_live2d_params(pose, mirror=True)}
     assert params_u["FaceAngleX"] == -params_m["FaceAngleX"]
+
+
+def _pose_with_face(**shapes: float) -> CanonicalPoseFrame:
+    face = np.zeros(52, dtype=np.float32)
+    for name, weight in shapes.items():
+        face[ARKIT_SHAPES.index(name)] = weight
+    quats = np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (52, 1))
+    return CanonicalPoseFrame(0.0, 0.0, 0, quats, np.zeros(3, dtype=np.float32), face=face)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_eyes_look_where_the_performer_does(mirror: bool) -> None:
+    looks_left_and_up = {"eyeLookOutLeft": 1.0, "eyeLookInRight": 1.0, "eyeLookUpLeft": 0.5, "eyeLookUpRight": 0.5}
+    bones = {name: rotation for name, _, rotation in pose_to_vmc_bones(_pose_with_face(**looks_left_and_up), mirror=mirror)}
+    assert len(bones) == 54
+    for eye in ("LeftEye", "RightEye"):
+        x, y, z = _quat_rotate_vec(_unity_quat_to_three(bones[eye]), np.array([0.0, 0.0, 1.0]))
+        # The avatar's left is +X. All the way aside is 10 degrees.
+        assert math.degrees(math.atan2(x, z)) == pytest.approx(-10 if mirror else 10, abs=0.01)
+        assert math.degrees(math.asin(y)) == pytest.approx(5, abs=0.01)
+
+
+def test_live2d_inputs_of_a_face() -> None:
+    def inputs(*, mirror: bool = False, **shapes: float) -> dict[str, float]:
+        entries = pose_to_live2d_params(_pose_with_face(**shapes), mirror=mirror)
+        assert all(entry["type"] == "input" for entry in entries[6:])
+        return {entry["id"]: entry["value"] for entry in entries}
+
+    resting = inputs()
+    assert (resting["EyeOpenLeft"], resting["EyeOpenRight"], resting["MouthOpen"], resting["MouthSmile"]) == (0.5, 0.5, 0, 0.5)
+    assert sum(name.startswith("ARKit") for name in resting) == 52
+
+    face = {"eyeBlinkLeft": 1.0, "eyeWideRight": 1.0, "browInnerUp": 0.4, "browDownRight": 0.9, "mouthLeft": 0.6}
+    face |= {"eyeLookOutLeft": 0.8, "eyeLookInRight": 0.8, "jawOpen": 0.5, "mouthSmileLeft": 0.5, "mouthSmileRight": 0.5}
+    for mirror, own, other in ((False, "Left", "Right"), (True, "Right", "Left")):
+        shown = inputs(mirror=mirror, **face)
+        assert (shown[f"EyeOpen{own}"], shown[f"EyeOpen{other}"]) == (0, 1)
+        assert (shown[f"Brow{own}Y"], shown[f"Brow{other}Y"]) == pytest.approx((0.4, -0.5))
+        assert shown["Brows"] == pytest.approx(-0.05)
+        # Persona counts looking to the person's own right as positive.
+        assert shown["EyeLeftX"] == shown["EyeRightX"] == pytest.approx(0.8 if mirror else -0.8)
+        assert shown["MouthX"] == pytest.approx(-0.6 if mirror else 0.6)
+        assert shown["MouthOpen"] == shown["VoiceVolumePlusMouthOpen"] == 0.5
+        assert shown["MouthSmile"] == shown["VoiceFrequencyPlusMouthSmile"] == pytest.approx(0.95)
+        assert shown[f"ARKitEyeBlink{own}"] == 1 and shown["ARKitJawOpen"] == 0.5
 
 
 def test_rot6d_parity_with_upstream_flowhmr_geometry() -> None:

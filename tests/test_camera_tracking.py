@@ -613,9 +613,9 @@ def test_playout_worker_recovers_slipped_latency_when_buffer_headroom_returns(mo
     underrun_after_refill: list[int] = []
 
     class FakeSender:
-        packets_sent = 0
+        host, port, packets_sent = eng.config.vmc_host, eng.config.vmc_port, 0
 
-        def send_pose(self, bones: object) -> None:
+        def send_pose(self, bones: object, *, camera: object = None, expressions: object = None) -> None:
             self.packets_sent += 1
             latencies_ms.append(eng.telemetry.measured_latency_ms)
             if self.packets_sent == 80:

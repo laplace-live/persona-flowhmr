@@ -194,6 +194,8 @@ class EngineConfig:
     perception_backend: PerceptionBackend = "auto"
     replay_tokens_path: str = ""
 
+    face_enabled: bool = False
+
     camera_tracking_enabled: bool = True
     camera_avatar_scale: float = 1.0
     camera_fov_deg: float = 0.0  # 0.0 = auto intrinsics (+ optical-zoom VO scaling); >0 = calibrated vertical FOV deg

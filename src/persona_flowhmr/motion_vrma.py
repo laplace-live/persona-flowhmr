@@ -11,11 +11,14 @@ from typing import BinaryIO
 
 import numpy as np
 
+from .face import ARKIT_SHAPES, vrm_expressions
 from .motion_io import atomic_motion_stream
 from .motion_skeleton import REST_OFFSETS_M
-from .retarget import SMPLH_PARENTS, SMPLH_TO_UNITY_BONES, CanonicalPoseFrame
+from .retarget import SMPLH_PARENTS, SMPLH_TO_UNITY_BONES, CanonicalPoseFrame, eye_rotations
 
 _CHUNK_FRAMES = 1024
+# The eyes of most avatars turn all the way at 90 degrees. Straight up or down, a gaze wouldn't have a left and a right.
+_GAZE_REACH_DEG = 85.0
 
 
 def _vrm_name(unity: str) -> str:
@@ -24,7 +27,24 @@ def _vrm_name(unity: str) -> str:
     return name[:1].lower() + name[1:]
 
 
-def _write_keyframes(stream: BinaryIO, frames: Sequence[CanonicalPoseFrame], offsets: list[int]) -> None:
+def _expression_weights(faces: np.ndarray, *, perfect_sync: bool) -> dict[str, np.ndarray]:
+    """The avatar's expressions in `(T, 52)` faces: `(T,)` weights by name. Where it looks isn't among them."""
+    if perfect_sync:
+        return {name: faces[:, i] for i, name in enumerate(ARKIT_SHAPES) if not name.startswith("eyeLook")}
+    return vrm_expressions(faces)
+
+
+def _face_tracks(faces: np.ndarray, *, perfect_sync: bool) -> list[np.ndarray]:
+    """The keys of all expressions and of the gaze. A VRMA stores a weight as the X of a node's translation."""
+    weights = np.array(list(_expression_weights(faces, perfect_sync=perfect_sync).values()))
+    translations = np.zeros((*weights.shape, 3), dtype="<f4")
+    translations[..., 0] = weights
+    return [*translations, eye_rotations(faces, reach_deg=_GAZE_REACH_DEG).astype("<f4", copy=False)]
+
+
+def _write_keyframes(
+    stream: BinaryIO, frames: Sequence[CanonicalPoseFrame], offsets: list[int], *, faced: bool, perfect_sync: bool
+) -> None:
     # glTF tracks occupy contiguous buffer views. Scatter each source batch to the
     # corresponding part of every track so disk-backed takes need only one pass.
     binary_start = stream.tell()
@@ -56,16 +76,28 @@ def _write_keyframes(stream: BinaryIO, frames: Sequence[CanonicalPoseFrame], off
         dots = (rotations[1:] * rotations[:-1]).sum(axis=2)
         rotations[1:] *= np.cumprod(np.where(dots < 0, -1, 1), axis=0)[:, :, None]
         previous_rotation = rotations[-1].copy()
-        tracks = (times, positions, *rotations.transpose(1, 0, 2))
-        for offset, values in zip(offsets, tracks):
+        tracks = [times, positions, *rotations.transpose(1, 0, 2)]
+        if faced:
+            faces = np.stack([f.face for f in batch])
+            if not np.isfinite(faces).all():
+                raise ValueError("VRMA requires finite face weights")
+            tracks += _face_tracks(faces, perfect_sync=perfect_sync)
+        for offset, values in zip(offsets, tracks, strict=True):
             stream.seek(binary_start + offset + first * values[0].nbytes)
             stream.write(values.tobytes())
 
 
-def write_vrma(path: Path, frames: Sequence[CanonicalPoseFrame]) -> None:
-    """Write the 52 local rotation tracks and a hips translation track in meters."""
+def write_vrma(path: Path, frames: Sequence[CanonicalPoseFrame], *, perfect_sync: bool = False) -> None:
+    """Write the 52 local rotation tracks, a hips translation track in meters and the face, if the take has one.
+
+    The face is the blinks, vowels and gaze that all avatars have or, with `perfect_sync`, ARKit's expressions for those
+    that have them. A file with both would move the eyes and the mouth of the latter twice.
+    """
     if not frames:
         raise ValueError("VRMA export requires at least one motion frame")
+    faced = frames[0].face is not None
+    if perfect_sync and not faced:
+        raise ValueError("A perfect sync VRMA requires a take with a face")
 
     names = [_vrm_name(name) for name in SMPLH_TO_UNITY_BONES]
     nodes = [{"name": name, "translation": rest} for name, rest in zip(names, REST_OFFSETS_M)]
@@ -100,14 +132,32 @@ def write_vrma(path: Path, frames: Sequence[CanonicalPoseFrame]) -> None:
     for index in range(len(nodes)):
         track(index, "rotation", accessor("VEC4", 4))
 
+    animation = {"specVersion": "1.0", "humanoid": {"humanBones": {name: {"node": i} for i, name in enumerate(names)}}}
+    roots = [0]
+
+    def face_node(name: str, prop: str, output: int) -> dict[str, int]:
+        roots.append(len(nodes))
+        nodes.append({"name": name})
+        track(roots[-1], prop, output)
+        return {"node": roots[-1]}
+
+    if faced:
+        expressions = {}
+        for name in _expression_weights(np.zeros((1, len(ARKIT_SHAPES))), perfect_sync=perfect_sync):
+            weights = accessor("VEC3", 3)
+            # Players look custom expressions up by their exact name, and avatars spell ARKit's with either first letter.
+            for spelling in (name, name[0].upper() + name[1:]) if perfect_sync else (name,):
+                expressions[spelling] = face_node(spelling, "translation", weights)
+        animation["expressions"] = {"custom" if perfect_sync else "preset": expressions}
+        animation["lookAt"] = face_node("LookAt", "rotation", accessor("VEC4", 4))
+
     extension = "VRMC_vrm_animation"
-    human_bones = {name: {"node": i} for i, name in enumerate(names)}
     document = {
         "asset": {"version": "2.0", "generator": "persona-flowhmr"},
         "extensionsUsed": [extension],
-        "extensions": {extension: {"specVersion": "1.0", "humanoid": {"humanBones": human_bones}}},
+        "extensions": {extension: animation},
         "scene": 0,
-        "scenes": [{"nodes": [0]}],
+        "scenes": [{"nodes": roots}],
         "nodes": nodes,
         "animations": [{"name": "FlowHMR", "channels": channels, "samplers": samplers}],
         "accessors": accessors,
@@ -124,4 +174,5 @@ def write_vrma(path: Path, frames: Sequence[CanonicalPoseFrame]) -> None:
         stream.write(struct.pack("<I4s", len(metadata), b"JSON"))
         stream.write(metadata)
         stream.write(struct.pack("<I4s", data_length, b"BIN\0"))
-        _write_keyframes(stream, frames, [view["byteOffset"] for view in views])
+        offsets = [view["byteOffset"] for view in views]
+        _write_keyframes(stream, frames, offsets, faced=faced, perfect_sync=perfect_sync)

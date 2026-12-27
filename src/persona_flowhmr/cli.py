@@ -45,6 +45,14 @@ def _add_solve_args(p: argparse.ArgumentParser) -> None:
         help="Lock horizontal XZ root travel at origin",
     )
     p.add_argument(
+        "--face",
+        dest="face_enabled",
+        action="store_const",
+        const=True,
+        help="Track the face as well (needs the files of `persona-flowhmr setup --face`)",
+    )
+    p.add_argument("--no-face", dest="face_enabled", action="store_const", const=False, help="Leave the face alone")
+    p.add_argument(
         "--camera-tracking",
         "--camera-track",
         dest="camera_tracking_enabled",
@@ -172,7 +180,7 @@ def _add_common_engine_args(p: argparse.ArgumentParser) -> None:
         dest="plugin_api_inject_params",
         action="store_const",
         const=True,
-        help="Also inject Live2D angles via `param.inject`",
+        help="Drive the Live2D model on stage via `param.inject`: its head and body angles, and its face if tracked",
     )
     p.add_argument(
         "--no-plugin-camera",
@@ -203,7 +211,11 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
-    status = download_missing_models(hf_token=args.hf_token or os.environ.get("HF_TOKEN"))
+    try:
+        status = download_missing_models(hf_token=args.hf_token or os.environ.get("HF_TOKEN"), face=args.face)
+    except RuntimeError as exc:
+        print(f"Setup failed: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(status, indent=2))
     if status.get("sam3d_download_error"):
         print(f"\n[ACTION REQUIRED] {status['sam3d_download_error']}", file=sys.stderr)
@@ -246,11 +258,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         while not stopping and engine.is_running:
             time.sleep(1.0)
             tel = engine.telemetry
+            face = f"face={tel.face_ms_per_frame:.1f}ms/{tel.face_state} " if cfg.face_enabled else ""
             print(
                 f"[{tel.state}] backend={tel.active_backend} cap={tel.capture_fps:.1f}fps "
                 f"play={tel.playout_fps:.1f}fps lat={tel.measured_latency_ms:.0f}ms "
                 f"lead={tel.buffer_lead_ms:.0f}ms yolo={tel.yolox_ms_per_frame:.1f}ms "
-                f"sam={tel.sam_ms_per_frame:.1f}ms mmdit={tel.mmdit_ms_per_window:.1f}ms "
+                f"sam={tel.sam_ms_per_frame:.1f}ms {face}mmdit={tel.mmdit_ms_per_window:.1f}ms "
                 f"cam={tel.camera_distance_m:.2f}m/{tel.camera_azimuth_deg:+.1f}deg "
                 f"cuts={tel.camera_cuts_detected} vmc_pkts={tel.vmc_packets_sent} underruns={tel.underruns}"
             )
@@ -344,6 +357,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         cfg = _config_from_args(args, base=EngineConfig(loop_video=False, vmc_enabled=False))
         if args.camera_motion and not cfg.camera_tracking_enabled:
             raise ValueError("Camera export requires camera tracking.")
+        if args.perfect_sync and not cfg.face_enabled:
+            raise ValueError("--perfect-sync requires --face.")
 
         engine = StreamingMocapEngine(cfg)
         try:
@@ -362,7 +377,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                 with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=dest.suffix, delete=False) as fp:
                     tmp = Path(fp.name)
                 cleanup.callback(_discard_export_temp, tmp)
-                write_motion(tmp, frames, camera=camera)
+                write_motion(tmp, frames, camera=camera, perfect_sync=args.perfect_sync)
                 staged.append((tmp, dest))
             _publish_outputs(staged)
             cleanup.pop_all()  # Each staged file now lives at its final path.
@@ -383,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_setup = sub.add_parser("setup", help="Verify/download public & SAM 3D Body checkpoints")
     p_setup.add_argument("--hf-token", default="", help="Hugging Face access token for gated sam-3d-body-dinov3")
+    p_setup.add_argument("--face", action="store_true", help="Also download Google's face networks (2 GB)")
     p_setup.set_defaults(func=cmd_setup)
 
     p_serve = sub.add_parser("serve", help="Launch the external app Web UI & API server")
@@ -403,6 +419,11 @@ def main(argv: list[str] | None = None) -> int:
         "--avatar", action="append", default=[], metavar="FILE", help="Avatar .vrma, .fbx or .vmd (repeatable)"
     )
     p_export.add_argument("--camera-motion", metavar="FILE", help="Camera .vmd output")
+    p_export.add_argument(
+        "--perfect-sync",
+        action="store_true",
+        help="Write the face to .vrma as ARKit's 52 expressions, for avatars that have them, instead of blinks and vowels",
+    )
     _add_solve_args(p_export)
     p_export.set_defaults(func=cmd_export)
 

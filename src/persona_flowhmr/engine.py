@@ -38,6 +38,8 @@ from .config import (
     sanitize_avatar_scale,
     sanitize_camera_fov_deg,
 )
+from .face import FaceTrack
+from .face_reader import FaceReader, FaceState
 from .motion_export import MotionRecording
 from .paths import FLOWHMR_CFG_PATH, FLOWHMR_CKPT_PATH, MOTION_STATS_PATH, YOLOX_CKPT_PATH, is_sam3d_available
 from .perception import (
@@ -48,7 +50,13 @@ from .perception import (
 )
 from .persona_api import PersonaPluginClient
 from .playout import PosePlayoutBuffer
-from .retarget import SMPLH_PARENTS, CanonicalPoseFrame, pose_to_live2d_params, pose_to_vmc_bones
+from .retarget import (
+    SMPLH_PARENTS,
+    CanonicalPoseFrame,
+    pose_to_live2d_params,
+    pose_to_vmc_bones,
+    pose_to_vmc_expressions,
+)
 from .setup_models import check_models_status
 from .solver import FlowHMRWindowSolver
 from .sources import CameraSource, PreviewRingBuffer, SampledFrame, VideoFileSource
@@ -65,6 +73,8 @@ class EngineTelemetry:
     playout_fps: float = 0.0
     yolox_ms_per_frame: float = 0.0
     sam_ms_per_frame: float = 0.0
+    face_ms_per_frame: float = 0.0
+    face_state: FaceState = "off"
     mmdit_ms_per_window: float = 0.0
     target_latency_ms: float = 0.0
     measured_latency_ms: float = 0.0
@@ -423,6 +433,7 @@ class StreamingMocapEngine:
         # takes < 0.2s instead of reloading 2.3 GB of weights.
         self._yolox: BatchedYoloxTracker | None = None
         self._sam3d: Sam3DStreamExtractor | None = None
+        self._face_reader: FaceReader | None = None  # only while face tracking is on
         self._solver: FlowHMRWindowSolver | None = None
         self._decoder: MotionLatentDecoder | None = None
 
@@ -523,9 +534,6 @@ class StreamingMocapEngine:
                 self.telemetry.camera_elevation_deg = 0.0
                 self.telemetry.camera_fov_deg = 0.0
 
-            if self._vmc_sender is not None:
-                self._vmc_sender.set_target(self.config.vmc_host, int(self.config.vmc_port))
-
         if was_running and (changed - _LIVE_FIELDS):
             self._stop_workers(wait=True)
             self.start()  # also reconnects the Plugin API client
@@ -566,8 +574,11 @@ class StreamingMocapEngine:
                 vmc_port=self.config.vmc_port,
                 bind_primary_avatar=True,
                 follow_movement=self.config.follow_movement,
+                face=self.config.face_enabled,
             )
             self.telemetry.plugin_api_vmc_source_id = str(res.get("sourceId") or "")
+            if self.config.face_enabled and res.get("boundInstanceId") and not client.shows_vmc_faces:
+                self.telemetry.error = "This version of LAPLACE Persona can't show a VRM avatar's face. Please update it."
         except Exception as exc:
             client.last_error = str(exc)
 
@@ -576,6 +587,10 @@ class StreamingMocapEngine:
         device = "cuda" if torch.cuda.is_available() else "cpu"
         cfg = self.config
         preset = cfg.get_preset()
+
+        if self._face_reader is not None and not cfg.face_enabled:
+            self._face_reader = None
+            torch.cuda.empty_cache()  # Persona and others can use its memory now.
 
         if self._yolox is None:
             self._yolox = BatchedYoloxTracker(ckpt_path=YOLOX_CKPT_PATH, device=device, use_compile=cfg.torch_compile)
@@ -608,6 +623,8 @@ class StreamingMocapEngine:
                 body_decoder_layers=preset.body_decoder_layers,
                 hand_decoder_layers=preset.hand_decoder_layers,
             )
+            if self._face_reader is None and cfg.face_enabled:
+                self._face_reader = FaceReader(device=device, use_compile=cfg.torch_compile)
             return self._sam3d, "sam3d"
 
         # `auto` without SAM3D checkpoint raises clear actionable instructions.
@@ -921,12 +938,17 @@ class StreamingMocapEngine:
             sam_stride = max(1, self.config.effective_sam_stride()) if is_sam else 1
             keyframe_mode = sam_stride > 1  # sparse SAM keyframes, lerped tokens in between
             batch_frames = kf_chunk * sam_stride
+            face_reader = self._face_reader if is_sam else None  # SAM 3D Body tells where the head is.
+            face_track = FaceTrack() if face_reader is not None else None
 
             # Pre-compile SAM 3D Body + MMDiT static shapes before buffering starts so live windows
             # never pay Dynamo/Triton compilation latency mid-stream.
             yolox.warmup(batch_frames)
             if is_sam:
                 extractor.warmup()
+            if face_reader is not None:
+                face_reader.configure(batch_frames)
+                face_reader.warmup()
             self._solver.warmup(preset.window_frames, steps=preset.ode_steps)
             if self._stop_event.is_set():
                 warmup_done_event.set()
@@ -970,6 +992,7 @@ class StreamingMocapEngine:
                     prev_track_cam = track_cam
 
                     rgb_list = [s.rgb for s in batch]
+                    frame_indices = [s.frame_index for s in batch]
                     stream_resets = [s.is_stream_reset for s in batch]
                     h, w = rgb_list[0].shape[:2]
                     fov_cfg = sanitize_camera_fov_deg(self.config.camera_fov_deg)
@@ -1026,6 +1049,11 @@ class StreamingMocapEngine:
                     bboxes = yolox.detect_and_track_batch(rgb_list, reset_flags=cut_or_reset)
                     t1 = time.perf_counter()
 
+                    if keyframe_mode:
+                        kf_pos = _plan_keyframes(frame_indices, cut_or_reset, keyframes.prev_kf_idx, sam_stride)
+                    else:
+                        kf_pos = list(range(len(batch)))  # SAM looks at every frame
+
                     if track_cam:
                         assert vo_tracker is not None and vo_pool is not None
                         allow_zoom = fov_cfg <= 0.0
@@ -1068,12 +1096,6 @@ class StreamingMocapEngine:
                         vo_future = vo_pool.submit(_step_vo_batch)
 
                         if keyframe_mode:
-                            kf_pos = _plan_keyframes(
-                                [s.frame_index for s in batch],
-                                cut_or_reset,
-                                keyframes.prev_kf_idx,
-                                sam_stride,
-                            )
                             kf_tokens, kf_cam_t, kf_j3d = extractor.extract_chunk_with_camera(
                                 [rgb_list[i] for i in kf_pos],
                                 bboxes[kf_pos],
@@ -1102,13 +1124,8 @@ class StreamingMocapEngine:
                                 cam_ts[:, 2] = new_tz
                                 j3ds[:, :, 2] += delta_tz[:, None]
                     else:
+                        cam_k_pre = cam_k
                         if keyframe_mode:
-                            kf_pos = _plan_keyframes(
-                                [s.frame_index for s in batch],
-                                cut_or_reset,
-                                keyframes.prev_kf_idx,
-                                sam_stride,
-                            )
                             kf_tokens = extractor.extract_chunk(
                                 [rgb_list[i] for i in kf_pos],
                                 bboxes[kf_pos],
@@ -1118,6 +1135,21 @@ class StreamingMocapEngine:
                             tokens = _extract_dense(extractor, rgb_list, bboxes, cam_k, stream_resets)
 
                     t2 = time.perf_counter()
+
+                    if face_reader is not None and face_track is not None:
+                        readings = face_reader.read_batch(
+                            rgb_list,
+                            frame_indices,
+                            shot_ids,
+                            yolox.lost,
+                            keyframes=kf_pos,
+                            head_points=extractor.head_points,
+                            cameras_k=cam_k_pre[kf_pos],
+                        )
+                        for f_idx, shot, reading in zip(frame_indices, shot_ids, readings):
+                            face_track.add(f_idx, shot, reading)
+                        self.telemetry.face_state = face_reader.state
+                        self.telemetry.face_ms_per_frame = round((time.perf_counter() - t2) * 1000.0 / len(batch), 2)
 
                     metas: list[_PendingFrameMeta] = []
                     for i, (s, bbox) in enumerate(zip(batch, bboxes)):
@@ -1183,6 +1215,7 @@ class StreamingMocapEngine:
                     camera_solver=camera_solver,
                     stream_frame0_hips=stream_frame0_hips,
                     first_commit_event=first_commit_event,
+                    face_track=face_track,
                 )
         except Exception as exc:
             self.telemetry.state = "error"
@@ -1206,6 +1239,7 @@ class StreamingMocapEngine:
         camera_solver: StreamingCameraSolver | None,
         stream_frame0_hips: list[np.ndarray | None],
         first_commit_event: threading.Event,
+        face_track: FaceTrack | None = None,
     ) -> int:
         """Solve and commit every stride window whose frames are available; returns the next frame to emit."""
         assert self._solver is not None
@@ -1378,6 +1412,8 @@ class StreamingMocapEngine:
                     if camera_solver is not None:
                         camera_solver.anchor_stream_origin(cf.hips_pos_rh)
 
+            if face_track is not None:
+                committed = [replace(cf, face=face_track.show(cf.frame_index)) for cf in committed]
             self._playout_buffer.push_many(committed)
             if self.recording.active:
                 self.recording.append(committed, mirror=self.config.mirror, follow=self.config.follow_movement)
@@ -1402,6 +1438,7 @@ class StreamingMocapEngine:
         next_tick_mono = playout_origin_mono
         playout_rate = _RateMeter()
         last_param_inject_mono = 0.0
+        vmc_shows_face = False
 
         while not self._stop_event.is_set():
             dt_out = 1.0 / float(self.config.playout_fps)
@@ -1470,18 +1507,29 @@ class StreamingMocapEngine:
                 self.telemetry.camera_elevation_deg = 0.0
                 self.telemetry.camera_fov_deg = 0.0
 
+            vmc_target = (self.config.vmc_host, int(self.config.vmc_port))
+            if self._vmc_sender is not None and vmc_target != (self._vmc_sender.host, self._vmc_sender.port):
+                if vmc_shows_face:  # The avatar at the old address would keep the last expression.
+                    self._release_vmc_face(pose)
+                    vmc_shows_face = False
+                self._vmc_sender.set_target(*vmc_target)
+
             if self.config.vmc_enabled and self._vmc_sender is not None:
                 bones = pose_to_vmc_bones(
                     pose,
                     mirror=self.config.mirror,
                     follow_movement=self.config.follow_movement,
                 )
+                vmc_cam = None
                 if cam_pose is not None and self.config.vmc_send_camera:
                     vmc_cam = camera_to_vmc_transform(cam_pose, mirror=self.config.mirror)
-                    self._vmc_sender.send_pose(bones, camera=vmc_cam)
-                else:
-                    self._vmc_sender.send_pose(bones)
+                expressions = pose_to_vmc_expressions(pose, mirror=self.config.mirror)
+                self._vmc_sender.send_pose(bones, camera=vmc_cam, expressions=expressions)
+                vmc_shows_face = expressions is not None
                 self.telemetry.vmc_packets_sent = self._vmc_sender.packets_sent
+            elif vmc_shows_face:
+                self._release_vmc_face(pose)
+                vmc_shows_face = False
 
             client = self._plugin_client
             if client is not None and client.is_connected and self.config.plugin_api_enabled:
@@ -1489,17 +1537,29 @@ class StreamingMocapEngine:
                     client.sync_camera_pose_fire_and_forget(cam_pose, mirror=self.config.mirror)
                     self.telemetry.plugin_api_camera_syncs = client.camera_patches_sent
 
-                if (
-                    self.config.plugin_api_inject_params
-                    and client.has_live2d_model
-                    and (now_mono - last_param_inject_mono) >= 0.05
-                ):
+                # A blink is over in a tenth of a second, so a face goes out more often.
+                inject_interval_s = 0.05 if pose.face is None else 0.03
+                if self.config.plugin_api_inject_params and (now_mono - last_param_inject_mono) >= inject_interval_s:
                     client.inject_params_fire_and_forget(pose_to_live2d_params(pose, mirror=self.config.mirror))
                     last_param_inject_mono = now_mono
 
             fps = playout_rate.tick(now_mono)
             if fps is not None:
                 self.telemetry.playout_fps = fps
+
+        if vmc_shows_face:
+            self._release_vmc_face(pose)
+
+    def _release_vmc_face(self, pose: CanonicalPoseFrame) -> None:
+        """Relax the avatar's face and let go of it. Without this, it would keep the last expression."""
+        if self._vmc_sender is None or pose.face is None:
+            return
+        relaxed = replace(pose, face=np.zeros_like(pose.face))
+        bones = pose_to_vmc_bones(relaxed, mirror=self.config.mirror, follow_movement=self.config.follow_movement)
+        expressions = pose_to_vmc_expressions(relaxed)
+        for _ in range(2):  # Persona holds a face back that comes within 10 ms of another, until the next packet.
+            self._vmc_sender.send_pose(bones, expressions=expressions, release_face=True)
+            time.sleep(0.015)
 
     def render_live_jpeg(self) -> bytes | None:
         """Encode the latest live input frame (with detected person bbox) as JPEG."""

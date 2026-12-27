@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .face import mirror_face
 from .recorded_frames import RecordedFrames
 from .retarget import MIRRORED_UNITY_BONES, SMPLH_TO_UNITY_BONES, CanonicalPoseFrame
 
@@ -22,9 +23,12 @@ def _record_pose(pose: CanonicalPoseFrame, mirror: bool, follow: bool) -> Canoni
     hips = pose.hips_pos_rh
     rotations = pose.quats_rh_xyzw
     camera = pose.camera
+    face = pose.face
     if mirror:
         hips = hips * _MIRROR_POS
         rotations = rotations[_MIRROR_ORDER] * _MIRROR_QUAT
+        if face is not None:
+            face = mirror_face(face)
         if camera is not None:
             camera = replace(
                 camera,
@@ -36,7 +40,7 @@ def _record_pose(pose: CanonicalPoseFrame, mirror: bool, follow: bool) -> Canoni
             )
     if not follow:
         hips = np.array([0, hips[1], 0], dtype=np.float32)
-    return replace(pose, quats_rh_xyzw=rotations, hips_pos_rh=hips, camera=camera, joints_cam_3d=None)
+    return replace(pose, quats_rh_xyzw=rotations, hips_pos_rh=hips, camera=camera, face=face, joints_cam_3d=None)
 
 
 class MotionRecording:
@@ -46,6 +50,7 @@ class MotionRecording:
         self._lock = threading.Lock()
         self.active = False
         self._has_camera = False
+        self._has_face = False
         self._start_frame = 0
         self._end_frame: int | None = None
         self._committed_until = 0
@@ -57,7 +62,7 @@ class MotionRecording:
                 raise ValueError("Wait for the final frames of the current recording.")
             if not self.active:
                 self._frames = RecordedFrames()
-                self._has_camera = False
+                self._has_camera = self._has_face = False
                 # Arm before sampling the capture clock so a concurrent commit cannot skip the first frame.
                 self.active = True
                 self._start_frame = capture_count() if capture_count else 0
@@ -79,6 +84,7 @@ class MotionRecording:
                 self._frames.extend(_record_pose(p, mirror, follow) for p in poses)
                 if not self._has_camera:
                     self._has_camera = any(p.camera is not None for p in poses)
+                self._has_face = poses[0].face is not None  # The setting can't change during a take.
             if final_batch:
                 self.active = False
 
@@ -107,12 +113,17 @@ class MotionRecording:
         with self._lock:
             return {
                 "active": self.active, "finishing": self.active and self._end_frame is not None,
-                "frames": len(self._frames), "has_camera": self._has_camera,
+                "frames": len(self._frames), "has_camera": self._has_camera, "has_face": self._has_face,
             }
 
 
-def write_motion(path: Path, frames: Sequence[CanonicalPoseFrame], *, camera: bool = False) -> None:
-    """Choose a writer by file extension. Format-specific imports stay off the live path."""
+def write_motion(
+    path: Path, frames: Sequence[CanonicalPoseFrame], *, camera: bool = False, perfect_sync: bool = False
+) -> None:
+    """Choose a writer by file extension. Format-specific imports stay off the live path.
+
+    `perfect_sync` is for a VRMA's face, see `write_vrma`.
+    """
     ext = path.suffix.lower()
     if camera:
         if ext != ".vmd":
@@ -123,7 +134,7 @@ def write_motion(path: Path, frames: Sequence[CanonicalPoseFrame], *, camera: bo
     elif ext == ".vrma":
         from .motion_vrma import write_vrma
 
-        write_vrma(path, frames)
+        write_vrma(path, frames, perfect_sync=perfect_sync)
     elif ext == ".fbx":
         from .motion_fbx import write_fbx
 

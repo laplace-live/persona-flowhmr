@@ -23,7 +23,7 @@ def test_full_video_controls_are_opt_in_and_offer_paired_and_individual_download
     assert "downloadTake" not in controls
     assert formats == {
         "avatar-vrma-camera.zip", "avatar-fbx-camera.zip", "avatar-vmd-camera.zip",
-        "avatar.vrma", "avatar.fbx", "avatar.vmd", "camera.vmd",
+        "avatar.vrma", "avatar-perfect-sync.vrma", "avatar.fbx", "avatar.vmd", "camera.vmd",
     }
 
 

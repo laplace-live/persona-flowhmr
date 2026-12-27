@@ -5,8 +5,9 @@ Matches the exact wire protocol in `@laplace.live/persona-sdk` (`wire/envelope.t
   - Handshake: `Authorization: Bearer <token>` + server `{"kind": "hello", "protocol": ..., "app": ...}`
   - `session.identify` (`{name, version, developer}`)
   - VMC receiver setup: `settings.get`, `tracking.addSource` / `tracking.updateSource`, `pose.setEnabled`,
-    `scene.get` + `instance.setTrackingSources` (`{instanceId, poseSourceId}`)
-  - Live2D parameter & input leases: `param.inject` (`{entries: [{type, id, value}]}`)
+    `tracking.setEnabled` (for a face), `scene.get` + `instance.setTrackingSources`
+    (`{instanceId, poseSourceId, faceSourceId}`)
+  - Live2D parameter & input leases: `param.inject` (`{entries: [{type, id, value, instanceId}]}`)
   - Stage verification: `tracking.status` & `stage.capture` (`{dataUrl, width, height}`)
 """
 
@@ -28,6 +29,12 @@ if TYPE_CHECKING:
     from .camera_tracker import CameraPoseFrame
 
 from . import __version__
+
+
+def _models(listed: Any, model_format: str) -> list[dict[str, Any]]:
+    """The models of one format on stage, in an answer to `instance.list`."""
+    instances = listed.get("instances", []) if isinstance(listed, dict) else []
+    return [it for it in instances if it.get("kind") == "model" and it.get("format") == model_format]
 
 
 class PersonaPluginError(RuntimeError):
@@ -65,7 +72,6 @@ class PersonaPluginClient:
         self._stop = threading.Event()
 
         self.server_hello: dict[str, Any] | None = None
-        self.has_live2d_model: bool = True
         self.has_vrm_model: bool = True
         self.bound_vrm_instance_id: str | None = None
         self.bound_vrm_placement: dict[str, Any] | None = None
@@ -78,11 +84,22 @@ class PersonaPluginClient:
         self._pending_vrm_camera: dict[str, Any] | None = None
         self._pending_camera_pose: tuple[CameraPoseFrame, bool] | None = None
         self._last_sent_vrm_camera: dict[str, Any] | None = None
+        self._live2d_instance_id: str | None = None
+        self._next_live2d_lookup_mono: float = float("-inf")
         self.last_error: str = ""
 
     @property
     def is_connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def _capabilities(self) -> set[str]:
+        return set((self.server_hello or {}).get("app", {}).get("capabilities", []))
+
+    @property
+    def shows_vmc_faces(self) -> bool:
+        """Whether this version of Persona can give an avatar the face of a `vmc` source."""
+        return "tracking-vmc-face" in self._capabilities
 
     def start(self, timeout_s: float = 5.0) -> bool:
         if self._thread is not None and self._thread.is_alive():
@@ -134,6 +151,8 @@ class PersonaPluginClient:
                 ) as ws:
                     self._ws = ws
                     self._last_sent_vrm_camera = None
+                    self._live2d_instance_id = None
+                    self._next_live2d_lookup_mono = float("-inf")
                     with self._placement_lock:
                         self._placement_gen += 1
                         self.bound_vrm_placement = None
@@ -224,7 +243,7 @@ class PersonaPluginClient:
         try:
             await self._ws.send(json.dumps(frame))
             return await asyncio.wait_for(fut, timeout=max(0.05, float(timeout_s)))
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise TimeoutError(f"Plugin API request {method!r} timed out after {timeout_s:.2f}s") from exc
         finally:
             self._pending.pop(req_id, None)
@@ -247,8 +266,12 @@ class PersonaPluginClient:
         *,
         bind_primary_avatar: bool = True,
         follow_movement: bool = True,
+        face: bool = False,
     ) -> dict[str, Any]:
-        """Ensure Persona has an enabled `vmc` tracking source on `vmc_port` and bind any VRM avatar."""
+        """Ensure Persona has an enabled `vmc` tracking source on `vmc_port` and bind any VRM avatar.
+
+        With `face`, the avatar takes its face from there too, as far as Persona `shows_vmc_faces`.
+        """
         settings_res = self.call("settings.get")
         settings = settings_res.get("settings", {}) if isinstance(settings_res, dict) else {}
         sources = settings.get("tracking", {}).get("sources", [])
@@ -271,6 +294,9 @@ class PersonaPluginClient:
 
         # Enable network body master switch (`pose.setEnabled`).
         self.call("pose.setEnabled", {"enabled": True})
+        face = face and self.shows_vmc_faces
+        if face:
+            self.call("tracking.setEnabled", {"enabled": True})
 
         bound_instance_id: str | None = None
         if bind_primary_avatar:
@@ -278,25 +304,18 @@ class PersonaPluginClient:
                 start_gen = self._placement_gen
                 self.bound_vrm_placement = None
                 self.vrm_placement_valid = False
-            inst_res = self.call("instance.list")
-            instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-            self.has_live2d_model = any(
-                it.get("kind") == "model" and it.get("format") == "live2d" for it in instances
-            )
-            vrm_inst = next(
-                (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
-                None,
-            )
+            vrm_inst = next(iter(_models(self.call("instance.list"), "vrm")), None)
             self.has_vrm_model = vrm_inst is not None
             if vrm_inst is not None:
                 bound_instance_id = str(vrm_inst["instanceId"])
                 self.bound_vrm_instance_id = bound_instance_id
-                caps = set((self.server_hello or {}).get("app", {}).get("capabilities", []))
                 bind_req: dict[str, Any] = {
                     "instanceId": bound_instance_id,
                     "poseSourceId": source_id,
                 }
-                if "pose-movement-options" in caps:
+                if face:
+                    bind_req["faceSourceId"] = source_id
+                if "pose-movement-options" in self._capabilities:
                     bind_req["poseFollowMovement"] = bool(follow_movement)
                 self.call("instance.setTrackingSources", bind_req)
                 try:
@@ -331,14 +350,7 @@ class PersonaPluginClient:
                 with self._placement_lock:
                     if self._placement_gen != start_gen:
                         continue
-                instances = inst_res.get("instances", []) if isinstance(inst_res, dict) else []
-                self.has_live2d_model = any(
-                    it.get("kind") == "model" and it.get("format") == "live2d" for it in instances
-                )
-                vrm_inst = next(
-                    (it for it in instances if it.get("kind") == "model" and it.get("format") == "vrm"),
-                    None,
-                )
+                vrm_inst = next(iter(_models(inst_res, "vrm")), None)
                 self.has_vrm_model = vrm_inst is not None
                 if vrm_inst is None:
                     with self._placement_lock:
@@ -471,14 +483,39 @@ class PersonaPluginClient:
 
         asyncio.run_coroutine_threadsafe(_enqueue(), self._loop)
 
+    async def _find_live2d_model(self) -> None:
+        """Note which Live2D model is on stage. Of several, that's the scene's primary model, or else the first."""
+        try:
+            listed = await self._send_request_async("instance.list")
+            found = [str(it["instanceId"]) for it in _models(listed, "live2d")]
+            if len(found) > 1:
+                primary = await self._send_request_async("instance.get")
+                found.sort(key=lambda instance_id: instance_id != primary["runtime"]["instanceId"])
+            self._live2d_instance_id = found[0] if found else None
+        except Exception as exc:
+            self.last_error = str(exc)
+        finally:
+            self._next_live2d_lookup_mono = time.monotonic() + 1.0
+
     def inject_params_fire_and_forget(self, entries: list[dict[str, Any]]) -> None:
-        """Asynchronously inject `InjectEntry[]` (`param.inject`) without blocking the playout clock."""
-        if not self.is_connected or not self.has_live2d_model or self._loop is None or not entries:
+        """Asynchronously inject `InjectEntry[]` (`param.inject`) into the Live2D model on stage, if there is one.
+
+        Never blocks the playout clock. The user can load or swap models at any time, so the stage is looked at again
+        every second. Without an `instanceId`, Persona would give the values to the scene's primary model, even a VRM.
+        """
+        if not self.is_connected or self._loop is None or not entries:
+            return
+        if time.monotonic() >= self._next_live2d_lookup_mono:
+            self._next_live2d_lookup_mono = float("inf")  # One at a time, also while Persona is slow to answer.
+            asyncio.run_coroutine_threadsafe(self._find_live2d_model(), self._loop)
+        instance_id = self._live2d_instance_id
+        if instance_id is None:
             return
 
         async def _send() -> None:
             try:
-                await self._send_request_async("param.inject", {"entries": entries})
+                addressed = [{**entry, "instanceId": instance_id} for entry in entries]
+                await self._send_request_async("param.inject", {"entries": addressed})
             except Exception as exc:
                 self.last_error = str(exc)
 

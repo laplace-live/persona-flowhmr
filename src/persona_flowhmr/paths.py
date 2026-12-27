@@ -84,6 +84,13 @@ SAM3D_CFG_PATH = SAM3D_DIR / "model_config.yaml"
 SAM3D_MHR_PATH = SAM3D_DIR / "assets" / "mhr_model.pt"
 # Every file the vendored `load_sam_3d_body` needs (it reads `model_config.yaml` next to the checkpoint).
 SAM3D_FILES = (SAM3D_CKPT_PATH, SAM3D_CFG_PATH, SAM3D_MHR_PATH)
+GNM_DIR = MODELS_DIR / "gnm"
+GMR_PATH = GNM_DIR / "gmr_head.tflite"
+GNM_TO_OPENXR_PATH = GNM_DIR / "gnm_head_to_openxr.tflite"
+GNM_HEAD_PATH = GNM_DIR / "gnm_head.npz"
+GNM_OPENXR_HEAD_PATH = GNM_DIR / "gnm_openxr_head.npz"
+# The optional face networks, in the order in which `GmrLite` takes them.
+FACE_FILES = (GMR_PATH, GNM_TO_OPENXR_PATH, GNM_HEAD_PATH, GNM_OPENXR_HEAD_PATH)
 
 _BOOTSTRAPPED = False
 

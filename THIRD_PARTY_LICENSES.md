@@ -35,3 +35,4 @@ Model weights downloaded at runtime via `persona-flowhmr setup` are subject to t
 - **`flowhmr_latest.ckpt` & `motion_stats.json`** ([`flowhmr/flowhmr`](https://github.com/flowhmr/flowhmr)): Apache License 2.0.
 - **`yolox_l.pth`** ([`Megvii-BaseDetection/YOLOX`](https://github.com/Megvii-BaseDetection/YOLOX)): Apache License 2.0.
 - **`facebook/sam-3d-body-dinov3` (`model.ckpt` & `mhr_model.pt`)**: Meta SAM License ([vendor/sam-3d-body/LICENSE](vendor/sam-3d-body/LICENSE)).
+- **`gnm/` (`google/gmr-v4`, `google/gnm-expression-mapper-v4` & `google/gnm-v4`)**, only with `setup --face` ([`google/GNM`](https://github.com/google/GNM)): Apache License 2.0.

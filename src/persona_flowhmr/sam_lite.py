@@ -12,16 +12,13 @@ from typing import Any
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention import sdpa_kernel
 
-from .cuda_graph import compiled
+from .cuda_graph import ATTENTION_KERNELS, compiled
 from .mhr_rig import MhrKeypointRig
 
 CROP_SIZE = 512
 _GRID = 32  # backbone patches per crop side
-
-# cuDNN's attention takes 60% of the time of PyTorch's default pick; the others cover GPUs it does not support.
-_ATTENTION_KERNELS = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 # Decoder tokens: pose, previous estimate, prompt, two hand boxes, then 70 2D and 70 3D keypoints.
 _HAND_BOX_TOKENS = slice(3, 5)
@@ -203,7 +200,7 @@ class SamLite(nn.Module):
 
     def _encode(self, crops: torch.Tensor) -> torch.Tensor:
         pixels = (crops.permute(0, 3, 1, 2).contiguous().float() / 255.0 - self.mean) / self.std
-        with sdpa_kernel(_ATTENTION_KERNELS, set_priority=True):
+        with sdpa_kernel(ATTENTION_KERNELS, set_priority=True):
             return self.backbone(pixels) + self.no_mask
 
     def run_body(
