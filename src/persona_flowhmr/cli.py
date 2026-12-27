@@ -112,7 +112,7 @@ def _add_solve_args(p: argparse.ArgumentParser) -> None:
         dest="torch_compile",
         action="store_const",
         const=False,
-        help="Disable torch.compile Triton acceleration",
+        help="Run without torch.compile and CUDA graphs (much slower)",
     )
 
 
