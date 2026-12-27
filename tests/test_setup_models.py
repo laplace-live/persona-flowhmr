@@ -127,6 +127,29 @@ def test_face_files_come_from_modelscope_when_hugging_face_fails(face_files, mon
     assert {path: path.read_bytes() for path in face_files} == face_files
 
 
+@pytest.mark.parametrize("damage", [lambda content: content[:-1], lambda content: content[::-1]], ids=["short", "wrong"])
+def test_setup_replaces_a_damaged_face_file(face_files, monkeypatch: pytest.MonkeyPatch, damage) -> None:
+    asked = _serve(monkeypatch, {"huggingface.co": lambda content: content})
+    setup_models.download_missing_models(face=True)
+    head = next(path for path in face_files if path.name == "head.npz")
+    head.write_bytes(damage(face_files[head]))
+    asked.clear()
+    setup_models.download_missing_models(face=True)
+    assert asked == ["huggingface.co head.npz"] and head.read_bytes() == face_files[head]
+
+
+def test_face_tracking_is_ready_once_all_files_are_there_in_full(face_files) -> None:
+    *others, last = face_files.items()
+    for path, content in others:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+    path, content = last
+    for there, ready in ((None, False), (content[:-1], False), (content, True)):
+        if there is not None:
+            path.write_bytes(there)
+        assert setup_models.is_face_available() == setup_models.check_models_status()["face_ready"] == ready
+
+
 def test_wrong_face_file_is_never_kept(face_files, monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, {"huggingface.co": lambda content: content[::-1], "modelscope.cn": OSError("unreachable")})
     with pytest.raises(RuntimeError, match=r"network\.tflite .*huggingface.co: SHA256.*modelscope.cn: unreachable"):

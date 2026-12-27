@@ -11,7 +11,8 @@ import torch
 
 from .cuda_graph import GraphedStage
 from .gmr_lite import FACE_CROP_SIZE, GmrLite
-from .paths import FACE_FILES, GNM_DIR, is_face_available
+from .paths import FACE_FILES, GNM_DIR
+from .setup_models import is_face_available
 
 FaceState = Literal["off", "not_in_view", "too_small", "turned_away", "reading"]
 

@@ -76,13 +76,18 @@ _FACE_DOWNLOADS = {
 }
 
 
-def _file_size_mb(path: Path) -> float | None:
-    """Size in MB if `path` is a regular file, else None (a single `stat` call)."""
+def _file_size(path: Path) -> int | None:
+    """Size in bytes if `path` is a regular file, else None (a single `stat` call)."""
     try:
         st = path.stat()
     except OSError:
         return None
-    return round(st.st_size / (1024 * 1024), 2) if stat.S_ISREG(st.st_mode) else None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def is_face_available() -> bool:
+    """Whether Google's face networks are all installed, each in its full size."""
+    return all(_file_size(path) == size for path, (_, _, _, size, _) in _FACE_DOWNLOADS.items())
 
 
 def check_models_status() -> dict[str, Any]:
@@ -102,8 +107,8 @@ def check_models_status() -> dict[str, Any]:
     }
     items = {}
     for key, path in {**public, "j_regressor": J_REGRESSOR_PATH, **sam3d, **face}.items():
-        size_mb = _file_size_mb(path)
-        items[key] = {"path": str(path), "exists": size_mb is not None, "size_mb": size_mb or 0.0}
+        size = _file_size(path)
+        items[key] = {"path": str(path), "exists": size is not None, "size_mb": round((size or 0) / (1024 * 1024), 2)}
     public_ready = all(items[k]["exists"] for k in public)
     sam3d_ready = all(items[k]["exists"] for k in sam3d)
     return {
@@ -111,7 +116,7 @@ def check_models_status() -> dict[str, Any]:
         "public_ready": public_ready,
         "sam3d_ready": sam3d_ready,
         "ready_for_live_camera": public_ready and sam3d_ready,
-        "face_ready": all(items[k]["exists"] for k in face),
+        "face_ready": is_face_available(),
         "files": items,
     }
 
@@ -189,10 +194,18 @@ def _download_sam3d_from_modelscope(dest_dir: Path) -> None:
             _download_verified(url, dst, size=size, sha256=str(meta.get("Sha256") or "").lower())
 
 
+def _sha256(path: Path) -> str:
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def _download_face_models() -> None:
-    """Download Google's face networks from Hugging Face, or from ModelScope where that fails."""
+    """Download Google's face networks from Hugging Face, or from ModelScope where that fails.
+
+    Files that are there already stay if they are as they should be.
+    """
     for dst, (repo, revision, rel_path, size, sha256) in _FACE_DOWNLOADS.items():
-        if dst.is_file():
+        if dst.is_file() and _sha256(dst) == sha256:
             continue
         errors = []
         for url in (hf_hub_url(repo, rel_path, revision=revision), _modelscope_url(repo, rel_path)):

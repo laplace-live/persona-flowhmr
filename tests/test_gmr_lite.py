@@ -10,7 +10,8 @@ from scipy.optimize import lsq_linear
 from persona_flowhmr import gmr_lite
 from persona_flowhmr.face import ARKIT_SHAPES, READING_SIZE
 from persona_flowhmr.gmr_lite import ArkitShapes, GmrLite, ShapeFit
-from persona_flowhmr.paths import FACE_FILES, GNM_HEAD_PATH, GNM_OPENXR_HEAD_PATH, GNM_TO_OPENXR_PATH, is_face_available
+from persona_flowhmr.paths import FACE_FILES, GNM_HEAD_PATH, GNM_OPENXR_HEAD_PATH, GNM_TO_OPENXR_PATH
+from persona_flowhmr.setup_models import is_face_available
 
 needs_face_files = pytest.mark.skipif(not is_face_available(), reason="Needs the files of `setup --face`")
 

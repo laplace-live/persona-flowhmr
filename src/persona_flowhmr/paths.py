@@ -100,11 +100,6 @@ def is_sam3d_available() -> bool:
     return all(p.is_file() for p in SAM3D_FILES)
 
 
-def is_face_available() -> bool:
-    """Whether Google's face networks are all installed."""
-    return all(p.is_file() for p in FACE_FILES)
-
-
 def bootstrap_runtime() -> None:
     """Configure Windows OS truststore SSL certs and add bundled vendor packages to sys.path."""
     global _BOOTSTRAPPED
