@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import shutil
 import stat
@@ -198,7 +199,7 @@ def _download_face_models() -> None:
             try:
                 _download_verified(url, dst, size=size, sha256=sha256)
                 break
-            except (OSError, RuntimeError) as exc:
+            except (OSError, http.client.HTTPException, RuntimeError) as exc:
                 errors.append(f"{urllib.parse.urlsplit(url).netloc}: {exc}")
         else:
             raise RuntimeError(f"Could not download {dst.name} ({'; '.join(errors)})")

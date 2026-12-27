@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,7 +111,15 @@ def test_face_files_are_only_downloaded_on_request(face_files, monkeypatch: pyte
     assert len(asked) == 2  # Both are there now.
 
 
-@pytest.mark.parametrize("trouble", [OSError("unreachable"), lambda content: content[:-1], lambda content: content[::-1]])
+@pytest.mark.parametrize(
+    "trouble",
+    [
+        OSError("unreachable"),
+        http.client.IncompleteRead(b"half"),
+        lambda content: content[:-1],
+        lambda content: content[::-1],
+    ],
+)
 def test_face_files_come_from_modelscope_when_hugging_face_fails(face_files, monkeypatch, trouble) -> None:
     asked = _serve(monkeypatch, {"huggingface.co": trouble, "modelscope.cn": lambda content: content})
     setup_models.download_missing_models(face=True)
