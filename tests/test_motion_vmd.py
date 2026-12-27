@@ -6,6 +6,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from persona_flowhmr.camera_tracker import CameraPoseFrame
+from persona_flowhmr.face import ARKIT_SHAPES, vrm_expressions
 from persona_flowhmr.motion_vmd import write_avatar_vmd, write_camera_vmd
 from persona_flowhmr.retarget import CanonicalPoseFrame
 
@@ -60,6 +61,38 @@ def test_avatar_vmd_can_be_decoded_as_mmd_fk(tmp_path):
     assert struct.unpack_from("<5IIBI", data, end) == (0, 0, 0, 0, 1, 0, 1, 4)
     toggles = {_name(name): state for name, state in struct.iter_unpack("<20sB", data[end + 29 :])}
     assert toggles == {"左足ＩＫ": 0, "右足ＩＫ": 0, "左つま先ＩＫ": 0, "右つま先ＩＫ": 0}
+
+
+def test_avatar_vmd_face(tmp_path):
+    faces = np.random.default_rng(0).random((3, 52)).astype(np.float32)
+    faces[0] = 0
+    faces[0, [ARKIT_SHAPES.index(name) for name in ("eyeLookOutLeft", "eyeLookInRight")]] = 1
+    path = tmp_path / "face.vmd"
+    poses = [replace(_pose(), media_time_s=4 + i / 30, face=face) for i, face in enumerate(faces)]
+    write_avatar_vmd(path, poses)
+    data = path.read_bytes()
+    (bones,) = struct.unpack_from("<I", data, 50)
+    assert bones == 3 * 53
+    end = 54 + bones * 111
+    eyes = {}
+    for name, number, *values, _ in struct.iter_unpack("<15sI7f64s", data[54:end]):
+        if _name(name) in ("左目", "右目"):
+            eyes[_name(name), number] = Rotation.from_quat(np.array(values[3:]) * [-1, -1, 1, 1]).as_euler("YXZ", degrees=True)
+    np.testing.assert_allclose((eyes["左目", 0], eyes["右目", 0]), [(10, 0, 0)] * 2, atol=1e-4)
+
+    (count,) = struct.unpack_from("<I", data, end)
+    keys = struct.iter_unpack("<15sIf", data[end + 4 : end + 4 + count * 23])
+    morphs = {(_name(name), number): weight for name, number, weight in keys}
+    assert count == len(morphs) == 3 * 7
+    expected = vrm_expressions(faces)
+    for i in range(3):
+        for name, vowel in (("あ", "aa"), ("い", "ih"), ("う", "ou"), ("お", "oh")):
+            assert morphs[name, i] == pytest.approx(expected[vowel][i])
+        # Models add these up.
+        for name, eye in (("ウィンク２", "blinkLeft"), ("ｳｨﾝｸ２右", "blinkRight")):
+            assert morphs[name, i] >= 0 and morphs["まばたき", i] + morphs[name, i] == pytest.approx(expected[eye][i])
+        assert min(morphs["ウィンク２", i], morphs["ｳｨﾝｸ２右", i]) == 0
+    assert struct.unpack_from("<4IIBI", data, end + 4 + count * 23) == (0, 0, 0, 1, 0, 1, 4)
 
 
 def _camera():

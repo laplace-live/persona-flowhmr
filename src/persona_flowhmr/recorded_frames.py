@@ -9,6 +9,7 @@ from typing import BinaryIO
 import numpy as np
 
 from .camera_tracker import CameraPoseFrame
+from .face import ARKIT_SHAPES
 from .retarget import CanonicalPoseFrame
 
 _CAMERA = np.dtype([
@@ -18,16 +19,18 @@ _CAMERA = np.dtype([
 ])
 _FRAME = np.dtype([
     ("media", "f8"), ("capture", "f8"), ("index", "i8"), ("quats", "f4", (52, 4)),
-    ("hips", "f4", 3), ("tracked", "?"), ("camera", _CAMERA),
+    ("hips", "f4", 3), ("tracked", "?"), ("camera", _CAMERA), ("faced", "?"), ("face", "f4", len(ARKIT_SHAPES)),
 ])
 _EMPTY_CAMERA = np.zeros((), dtype=_CAMERA)
+_EMPTY_FACE = np.zeros(len(ARKIT_SHAPES), dtype=np.float32)
 
 
 def _pack(pose: CanonicalPoseFrame) -> tuple:
     camera = pose.camera
     cam = _EMPTY_CAMERA if camera is None else tuple(getattr(camera, key) for key in _CAMERA.names)
     return (pose.media_time_s, pose.capture_mono_s, pose.frame_index, pose.quats_rh_xyzw,
-            pose.hips_pos_rh, camera is not None, cam)
+            pose.hips_pos_rh, camera is not None, cam, pose.face is not None,
+            _EMPTY_FACE if pose.face is None else pose.face)
 
 
 def _unpack(row: np.void) -> CanonicalPoseFrame:
@@ -37,6 +40,7 @@ def _unpack(row: np.void) -> CanonicalPoseFrame:
         camera = CameraPoseFrame(**{key: cam[key] for key in _CAMERA.names})
     return CanonicalPoseFrame(
         float(row["media"]), float(row["capture"]), int(row["index"]), row["quats"], row["hips"], camera=camera,
+        face=row["face"] if row["faced"] else None,
     )
 
 

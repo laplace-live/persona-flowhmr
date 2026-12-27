@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .vmc_sender import BoneTransform, Pos3
+from .face import ARKIT_SHAPES, gaze, mirror_face, mouth_curve, mouth_opening
+from .vmc_sender import BoneTransform, Expression, Pos3
 
 if TYPE_CHECKING:
     from .camera_tracker import CameraPoseFrame
@@ -208,6 +209,8 @@ _RY_180_QUAT = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
 _RY_180_POS_SIGN = np.array([-1.0, 1.0, -1.0], dtype=np.float32)
 # Unity's left-handed VMC frame stores `(qx, -qy, -qz, qw)` for a right-handed `(qx, qy, qz, qw)`.
 _RH_TO_UNITY_QUAT_SIGN = np.array([1.0, -1.0, -1.0, 1.0], dtype=np.float32)
+# How far the eyes of a VRM avatar turn to look all the way aside, unless its author chose otherwise.
+_EYE_REACH_DEG = 10.0
 
 
 @dataclass(frozen=True)
@@ -221,6 +224,7 @@ class CanonicalPoseFrame:
     hips_pos_rh: np.ndarray    # (3,) pelvis world position in +X-left, +Y-up, +Z-forward meters
     joints_cam_3d: np.ndarray | None = None  # optional (22, 3) body joints in camera frame for 2D HUD
     camera: CameraPoseFrame | None = None    # optional dynamic 6-DoF stage camera pose & FOV
+    face: np.ndarray | None = None  # optional (52,) weights of `face.ARKIT_SHAPES`, by the performer's own sides
 
 
 def canonicalize_smplh_rotations(local_rot_mats: np.ndarray) -> np.ndarray:
@@ -244,13 +248,28 @@ def canonicalize_smplh_sequence(
     return canonicalize_smplh_rotations(local_rot_mats), cam_to_canonical_position(pelvis_world_cam)
 
 
+def eye_rotations(faces: np.ndarray, *, reach_deg: float = _EYE_REACH_DEG) -> np.ndarray:
+    """How both eyes turn in `(..., 52)` faces: `(..., 4)` local `(x, y, z, w)` in +X-left, +Y-up, +Z-forward space."""
+    left, up = np.moveaxis(gaze(faces) * math.radians(reach_deg / 2), -1, 0)
+    yaw_sin, yaw_cos, pitch_sin, pitch_cos = np.sin(left), np.cos(left), np.sin(-up), np.cos(up)
+    turns = (yaw_cos * pitch_sin, yaw_sin * pitch_cos, -yaw_sin * pitch_sin, yaw_cos * pitch_cos)
+    return np.stack(turns, axis=-1).astype(np.float32)
+
+
+def pose_to_vmc_expressions(pose: CanonicalPoseFrame, *, mirror: bool = False) -> list[Expression] | None:
+    """The pose's face as the weights of ARKit's 52 expressions, or None for a pose without one."""
+    if pose.face is None:
+        return None
+    return list(zip(ARKIT_SHAPES, (mirror_face(pose.face) if mirror else pose.face).tolist()))
+
+
 def pose_to_vmc_bones(
     pose: CanonicalPoseFrame,
     *,
     mirror: bool = False,
     follow_movement: bool = True,
 ) -> list[BoneTransform]:
-    """Convert a canonical +Z-forward SMPL-H pose into 52 Unity VMC `BoneTransform` tuples.
+    """Convert a canonical +Z-forward SMPL-H pose into 52 Unity VMC `BoneTransform` tuples, and the eyes of its face.
 
     Verified against LAPLACE Persona's `unityQuatToThree` (`[qx, -qy, -qz, qw]`)
     and `unityVec3ToThree` (`[-vx, vy, vz]`):
@@ -270,7 +289,12 @@ def pose_to_vmc_bones(
     hips_pos: Pos3 = (px, py, pz) if follow_movement else (0.0, py, 0.0)
 
     zero_pos: Pos3 = (0.0, 0.0, 0.0)
-    return [(name, hips_pos if idx == 0 else zero_pos, tuple(q)) for idx, (name, q) in enumerate(zip(names, quats))]
+    bones = [(name, hips_pos if idx == 0 else zero_pos, tuple(q)) for idx, (name, q) in enumerate(zip(names, quats))]
+    if pose.face is not None:
+        eyes = eye_rotations(pose.face)
+        turn = tuple((eyes if mirror else eyes * _RH_TO_UNITY_QUAT_SIGN).tolist())
+        bones += [("LeftEye", zero_pos, turn), ("RightEye", zero_pos, turn)]
+    return bones
 
 
 def _quat_to_euler_deg_yxz(q: np.ndarray) -> tuple[float, float, float]:
@@ -284,8 +308,37 @@ def _quat_to_euler_deg_yxz(q: np.ndarray) -> tuple[float, float, float]:
     return yaw, pitch, roll
 
 
+def _face_to_live2d_inputs(face: np.ndarray) -> dict[str, float]:
+    """Persona's tracking inputs for a face, as its webcam tracking derives them (`shared/tracking/derive.ts`)."""
+    at = dict(zip(ARKIT_SHAPES, face.tolist()))
+    looks_left, looks_up = gaze(face).tolist()
+    mouth_open, smile = float(mouth_opening(face)), float(0.5 + mouth_curve(face) / 2)
+    brows = [
+        max(at["browInnerUp"], at[f"browOuterUp{side}"]) - at[f"browDown{side}"] for side in ("Left", "Right")
+    ]
+    # An eye at rest is half way open, for it to widen from there.
+    eyes = [(1.0 - at[f"eyeBlink{side}"] + at[f"eyeWide{side}"]) / 2 for side in ("Left", "Right")]
+    inputs = {
+        "EyeOpenLeft": eyes[0],
+        "EyeOpenRight": eyes[1],
+        "EyeLeftX": -looks_left,
+        "EyeRightX": -looks_left,
+        "EyeLeftY": looks_up,
+        "EyeRightY": looks_up,
+        "BrowLeftY": brows[0],
+        "BrowRightY": brows[1],
+        "Brows": sum(brows) / 2,
+        "MouthOpen": mouth_open,
+        "VoiceVolumePlusMouthOpen": mouth_open,
+        "MouthSmile": smile,
+        "VoiceFrequencyPlusMouthSmile": smile,
+        "MouthX": at["mouthLeft"] - at["mouthRight"],
+    }
+    return inputs | {f"ARKit{name[0].upper()}{name[1:]}": weight for name, weight in at.items()}
+
+
 def pose_to_live2d_params(pose: CanonicalPoseFrame, *, mirror: bool = False) -> list[dict[str, float | str]]:
-    """Derive `InjectEntry[]` (`param.inject`) for Live2D models (`FaceAngleX/Y/Z` + `ParamBodyAngleX/Y/Z`)."""
+    """Derive `InjectEntry[]` (`param.inject`) for Live2D models (`FaceAngleX/Y/Z`, `ParamBodyAngleX/Y/Z` and the face)."""
     sign = -1.0 if mirror else 1.0
     q_hips = pose.quats_rh_xyzw[0]
     q_spine = quat_mul_xyzw(pose.quats_rh_xyzw[3], quat_mul_xyzw(pose.quats_rh_xyzw[6], pose.quats_rh_xyzw[9]))
@@ -298,6 +351,7 @@ def pose_to_live2d_params(pose: CanonicalPoseFrame, *, mirror: bool = False) -> 
     def clamp(v: float, lo: float, hi: float) -> float:
         return max(lo, min(hi, v))
 
+    face = {} if pose.face is None else _face_to_live2d_inputs(mirror_face(pose.face) if mirror else pose.face)
     return [
         {"type": "input", "id": "FaceAngleX", "value": clamp(sign * head_yaw, -30.0, 30.0)},
         {"type": "input", "id": "FaceAngleY", "value": clamp(-head_pitch, -30.0, 30.0)},
@@ -305,4 +359,5 @@ def pose_to_live2d_params(pose: CanonicalPoseFrame, *, mirror: bool = False) -> 
         {"type": "live2d-param", "id": "ParamBodyAngleX", "value": clamp(sign * body_yaw * 0.5, -10.0, 10.0)},
         {"type": "live2d-param", "id": "ParamBodyAngleY", "value": clamp(-body_pitch * 0.5, -10.0, 10.0)},
         {"type": "live2d-param", "id": "ParamBodyAngleZ", "value": clamp(-sign * body_roll * 0.5, -10.0, 10.0)},
+        *({"type": "input", "id": name, "value": value} for name, value in face.items()),
     ]

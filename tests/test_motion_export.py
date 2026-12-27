@@ -11,6 +11,7 @@ import pytest
 from persona_flowhmr import cli, engine, motion_vmd, recorded_frames
 from persona_flowhmr.camera_tracker import CameraPoseFrame
 from persona_flowhmr.config import EngineConfig
+from persona_flowhmr.face import ARKIT_SHAPES
 from persona_flowhmr.motion_export import MotionRecording
 from persona_flowhmr.retarget import CanonicalPoseFrame
 from persona_flowhmr.sources import SampledFrame
@@ -57,6 +58,25 @@ def test_recording_mirrors_anatomy_travel_and_camera(mirror, follow):
     assert (cam.orbit_elevation, cam.orbit_distance, cam.fov_deg, cam.is_cut) == (0.1, 3.2, 38.0, True)
     np.testing.assert_array_equal(source.hips_pos_rh, [0.25, 0.9, 1])
     np.testing.assert_array_equal(source.quats_rh_xyzw[1], [0.5, -0.5, 0.5, 0.5])
+
+
+@pytest.mark.parametrize("mirror", [True, False])
+def test_recording_keeps_the_face_and_mirrors_it(mirror):
+    faces = np.random.default_rng(0).random((3, 52)).astype(np.float32)
+    recording = MotionRecording()
+    recording.start()
+    recording.append([replace(_frame(i), face=face) for i, face in enumerate(faces)], mirror=mirror, follow=True)
+    recording.stop()
+    assert recording.status()["has_face"]
+    recorded = np.stack([pose.face for pose in recording.frames()])
+    left, right, jaw = (ARKIT_SHAPES.index(name) for name in ("mouthSmileLeft", "mouthSmileRight", "jawOpen"))
+    columns = [right, left, jaw] if mirror else [left, right, jaw]
+    np.testing.assert_array_equal(recorded[:, [left, right, jaw]], faces[:, columns])
+
+    recording.start()  # The next take is made without face tracking.
+    recording.append([_frame(0)], mirror=mirror, follow=True)
+    recording.stop()
+    assert not recording.status()["has_face"] and recording.frames()[0].face is None
 
 
 def test_recording_lifecycle_preserves_finished_take_during_next_recording():
@@ -118,13 +138,14 @@ def test_manual_capture_interval_filters_delayed_batches_and_finishes_without_an
     poses = [replace(_frame(i), camera=None) if 3 <= i < 7 else _frame(i) for i in range(10)]
     stream.recording.append(poses[:5], mirror=False, follow=True)
     stream.finish_recording()
-    assert stream.recording.status() == {"active": True, "finishing": True, "frames": 2, "has_camera": False}
+    without_extras = {"has_camera": False, "has_face": False}
+    assert stream.recording.status() == {"active": True, "finishing": True, "frames": 2} | without_extras
     stream.telemetry.frames_captured = len(poses)
     stream.finish_recording()  # A retried request keeps the original upper boundary.
     with pytest.raises(ValueError, match="final frames"):
         stream.begin_recording()
     stream.recording.append(poses[5:], mirror=False, follow=True)
-    assert stream.recording.status() == {"active": False, "finishing": False, "frames": 4, "has_camera": False}
+    assert stream.recording.status() == {"active": False, "finishing": False, "frames": 4} | without_extras
     assert [p.frame_index for p in stream.recording.frames()] == [3, 4, 5, 6]
 
 
@@ -195,6 +216,30 @@ def test_cli_exports_all_tracks_from_one_solve(source_file, tmp_path, inference)
     assert vmd.startswith(b"Vocaloid Motion Data") and int.from_bytes(vmd[50:54], "little") > 0
     data = camera.read_bytes()
     assert int.from_bytes(data[50:54], "little") == 0 and int.from_bytes(data[58:62], "little") == 5
+
+
+def _expressions(vrma: Path) -> dict[str, dict]:
+    raw = vrma.read_bytes()
+    (length,) = struct.unpack_from("<I", raw, 12)
+    return json.loads(raw[20 : 20 + length])["extensions"]["VRMC_vrm_animation"].get("expressions", {})
+
+
+@pytest.mark.parametrize(
+    ("flags", "kind"), [([], None), (["--face"], "preset"), (["--face", "--perfect-sync"], "custom")]
+)
+def test_cli_exports_the_face_on_request(source_file, tmp_path, inference, flags, kind):
+    recording = inference.return_value.recording
+
+    def record_video():
+        tracked = inference.call_args.args[0].face_enabled
+        recording.start()
+        face = np.zeros(52, dtype=np.float32) if tracked else None
+        recording.append([replace(_frame(i), face=face) for i in range(3)], mirror=False, follow=True)
+
+    inference.return_value.record_video.side_effect = record_video
+    path = tmp_path / "take.vrma"
+    assert cli.main(["export", "--video", str(source_file), "--avatar", str(path), *flags]) == 0
+    assert list(_expressions(path)) == ([kind] if kind else [])
 
 
 def test_offline_engine_flushes_last_partial_window_on_eof(source_file, tmp_path, monkeypatch):
@@ -312,6 +357,7 @@ def test_cli_warns_on_locked_backup_after_publishing_all_outputs(source_file, tm
         ["--avatar", "motion.bvh"],
         ["--camera-motion", "camera.vrma"],
         ["--no-camera-tracking", "--camera-motion", "camera.vmd"],
+        ["--perfect-sync", "--avatar", "motion.vrma"],  # without --face
     ],
 )
 def test_cli_rejects_invalid_exports_before_inference(source_file, outputs, inference):

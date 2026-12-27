@@ -94,6 +94,11 @@ class PosePlayoutBuffer:
             if (f0.camera is not None and f1.camera is not None)
             else (f0.camera if f0.camera is not None else f1.camera)
         )
+        face = (
+            ((1.0 - alpha) * f0.face + alpha * f1.face).astype(np.float32)
+            if (f0.face is not None and f1.face is not None)
+            else f0.face
+        )
         interp_pose = CanonicalPoseFrame(
             media_time_s=target_media_time_s,
             capture_mono_s=(1.0 - alpha) * f0.capture_mono_s + alpha * f1.capture_mono_s,
@@ -102,5 +107,6 @@ class PosePlayoutBuffer:
             hips_pos_rh=hips,
             joints_cam_3d=joints,
             camera=cam,
+            face=face,
         )
         return PlayoutSample(pose=interp_pose, buffer_lead_ms=lead_ms, interpolated=True, underrun=False)

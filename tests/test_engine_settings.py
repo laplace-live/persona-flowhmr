@@ -45,6 +45,12 @@ def test_cli_flags_overlay_saved_settings_without_dropping_unflagged_fields() ->
     assert cfg.video_path == str(DEFAULT_DEMO_VIDEO)
 
 
+@pytest.mark.parametrize(("flags", "saved", "expected"), [([], True, True), (["--no-face"], True, False), (["--face"], False, True)])
+def test_face_flags(flags: list[str], saved: bool, expected: bool) -> None:
+    assert not EngineConfig().face_enabled
+    assert cli._config_from_args(_parse_engine_flags(flags), base=EngineConfig(face_enabled=saved)).face_enabled == expected
+
+
 def test_live_settings_act_only_on_changed_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = StreamingMocapEngine(EngineConfig(), settings_path=tmp_path / "settings.json")
     actions: list[str] = []

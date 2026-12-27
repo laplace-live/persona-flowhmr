@@ -13,13 +13,17 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import hf_hub_download, hf_hub_url, snapshot_download
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 
 from . import __version__
 from .paths import (
     FLOWHMR_CFG_PATH,
     FLOWHMR_CKPT_PATH,
+    GMR_PATH,
+    GNM_HEAD_PATH,
+    GNM_OPENXR_HEAD_PATH,
+    GNM_TO_OPENXR_PATH,
     J_REGRESSOR_PATH,
     MODELS_DIR,
     MOTION_STATS_PATH,
@@ -34,7 +38,41 @@ from .paths import (
 )
 
 _USER_AGENT = f"persona-flowhmr/{__version__}"
-_MODELSCOPE_SAM3D_API = "https://modelscope.cn/api/v1/models/facebook/sam-3d-body-dinov3"
+_MODELSCOPE_API = "https://modelscope.cn/api/v1/models"
+_SAM3D_REPO = "facebook/sam-3d-body-dinov3"
+
+# Google's face networks: the repository, its revision on Hugging Face, the file, its size and its checksum.
+# ModelScope has copies of the same files.
+_FACE_DOWNLOADS = {
+    GMR_PATH: (
+        "google/gmr-v4",
+        "d035e2875e132e7b82924862c5e05974b041364c",
+        "v4_0/tflite/gmr_head/model.tflite",
+        1_872_660_656,
+        "6ad55f8ce0404940b7ac1da758ec7a663f7b433de20f6d3146c41506ddf7e877",
+    ),
+    GNM_TO_OPENXR_PATH: (
+        "google/gnm-expression-mapper-v4",
+        "90363294a9c1d3cefc2e983c6ab9e75ae34d178f",
+        "v4_0/tflite/gnm_head_pca_to_openxr/model.tflite",
+        2_707_332,
+        "3ad858ea7c74dc6f01af3a76f442717d99de555d19616254a2271d0b5df97ea1",
+    ),
+    GNM_HEAD_PATH: (
+        "google/gnm-v4",
+        "8d61589a34a9d2edbaf29a36bf280421f3aab632",
+        "v4_0/gnm_head.npz",
+        53_838_789,
+        "89bfb586614cf9baf7afbbe552877d6e96ea9d1877117fb8d01ebca0b0a2fc44",
+    ),
+    GNM_OPENXR_HEAD_PATH: (
+        "google/gnm-v4",
+        "8d61589a34a9d2edbaf29a36bf280421f3aab632",
+        "v4_0/gnm_openxr_head.npz",
+        33_613_623,
+        "92b12b276fa9612c529ff58ff68847691ba31ec3551f498f8f7e32a5dc544229",
+    ),
+}
 
 
 def _file_size_mb(path: Path) -> float | None:
@@ -47,7 +85,7 @@ def _file_size_mb(path: Path) -> float | None:
 
 
 def check_models_status() -> dict[str, Any]:
-    """Return presence and byte sizes of all required public and gated model files."""
+    """Return presence and byte sizes of all required public and gated model files, and of the optional face ones."""
     public = {
         "yolox_l": YOLOX_CKPT_PATH,
         "flowhmr_ckpt": FLOWHMR_CKPT_PATH,
@@ -55,8 +93,14 @@ def check_models_status() -> dict[str, Any]:
         "motion_stats": MOTION_STATS_PATH,
     }
     sam3d = {"sam3d_ckpt": SAM3D_CKPT_PATH, "sam3d_cfg": SAM3D_CFG_PATH, "sam3d_mhr": SAM3D_MHR_PATH}
+    face = {
+        "gmr": GMR_PATH,
+        "gnm_to_openxr": GNM_TO_OPENXR_PATH,
+        "gnm_head": GNM_HEAD_PATH,
+        "gnm_openxr_head": GNM_OPENXR_HEAD_PATH,
+    }
     items = {}
-    for key, path in {**public, "j_regressor": J_REGRESSOR_PATH, **sam3d}.items():
+    for key, path in {**public, "j_regressor": J_REGRESSOR_PATH, **sam3d, **face}.items():
         size_mb = _file_size_mb(path)
         items[key] = {"path": str(path), "exists": size_mb is not None, "size_mb": size_mb or 0.0}
     public_ready = all(items[k]["exists"] for k in public)
@@ -66,6 +110,7 @@ def check_models_status() -> dict[str, Any]:
         "public_ready": public_ready,
         "sam3d_ready": sam3d_ready,
         "ready_for_live_camera": public_ready and sam3d_ready,
+        "face_ready": all(items[k]["exists"] for k in face),
         "files": items,
     }
 
@@ -75,10 +120,53 @@ def _sam3d_repo_files() -> list[str]:
     return [p.relative_to(SAM3D_DIR).as_posix() for p in SAM3D_FILES]
 
 
+def _modelscope_url(repo: str, rel_path: str) -> str:
+    q_path = urllib.parse.quote(rel_path, safe="")
+    return f"{_MODELSCOPE_API}/{repo}/repo?Revision=master&FilePath={q_path}"
+
+
+def _download_verified(url: str, dst: Path, *, size: int, sha256: str) -> None:
+    """Stream `url` into a `.part` file, which only becomes `dst` once its size and SHA256 checksum are right."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_suffix(dst.suffix + ".part")
+    site, size_mb = urllib.parse.urlsplit(url).netloc, size / (1024 * 1024)
+    print(f"[{site}] Downloading {dst.name} ({size_mb:.2f} MB)...", file=sys.stderr, flush=True)
+
+    hasher = hashlib.sha256()
+    downloaded = 0
+    t0 = last_log = time.perf_counter()
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as out:
+        while chunk := r.read(8 * 1024 * 1024):
+            out.write(chunk)
+            hasher.update(chunk)
+            downloaded += len(chunk)
+            now = time.perf_counter()
+            if size > 10 * 1024 * 1024 and (now - last_log) >= 2.0:
+                done_mb = downloaded / (1024 * 1024)
+                print(
+                    f"  {dst.name}: {done_mb:.1f}/{size_mb:.1f} MB "
+                    f"({downloaded / size * 100.0:.1f}%, {done_mb / max(now - t0, 1e-3):.1f} MB/s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_log = now
+
+    if size > 0 and downloaded != size:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"Incomplete download for {dst.name}: got {downloaded}, expected {size}")
+    actual_sha = hasher.hexdigest().lower()
+    if sha256 and actual_sha != sha256:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"SHA256 mismatch for {dst.name}: got {actual_sha}, expected {sha256}")
+    part.replace(dst)
+    print(f"[{site}] Verified {dst.name} ({size_mb:.2f} MB, sha256 ok)", file=sys.stderr, flush=True)
+
+
 def _download_sam3d_from_modelscope(dest_dir: Path) -> None:
     """Download `facebook/sam-3d-body-dinov3` from ModelScope with size + SHA256 verification."""
-    headers = {"User-Agent": _USER_AGENT}
-    req = urllib.request.Request(f"{_MODELSCOPE_SAM3D_API}/repo/files?Recursive=true", headers=headers)
+    listing = f"{_MODELSCOPE_API}/{_SAM3D_REPO}/repo/files?Recursive=true"
+    req = urllib.request.Request(listing, headers={"User-Agent": _USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
 
@@ -89,61 +177,38 @@ def _download_sam3d_from_modelscope(dest_dir: Path) -> None:
         if f.get("Type") == "blob" and f.get("Path") in wanted
     ]
     if not blobs:
-        raise RuntimeError("ModelScope file listing returned no matching files for facebook/sam-3d-body-dinov3")
+        raise RuntimeError(f"ModelScope file listing returned no matching files for {_SAM3D_REPO}")
 
     for meta in blobs:
         rel_path = str(meta["Path"])
-        expected_size = int(meta.get("Size") or 0)
-        expected_sha = str(meta.get("Sha256") or "").lower()
+        size = int(meta.get("Size") or 0)
         dst = dest_dir / rel_path
-        if dst.is_file() and expected_size > 0 and dst.stat().st_size == expected_size:
+        if not (dst.is_file() and size > 0 and dst.stat().st_size == size):
+            url = _modelscope_url(_SAM3D_REPO, rel_path)
+            _download_verified(url, dst, size=size, sha256=str(meta.get("Sha256") or "").lower())
+
+
+def _download_face_models() -> None:
+    """Download Google's face networks from Hugging Face, or from ModelScope where that fails."""
+    for dst, (repo, revision, rel_path, size, sha256) in _FACE_DOWNLOADS.items():
+        if dst.is_file():
             continue
-
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        part = dst.with_suffix(dst.suffix + ".part")
-        q_path = urllib.parse.quote(rel_path, safe="")
-        dl_req = urllib.request.Request(f"{_MODELSCOPE_SAM3D_API}/repo?Revision=master&FilePath={q_path}", headers=headers)
-
-        hasher = hashlib.sha256()
-        downloaded = 0
-        t0 = time.perf_counter()
-        last_log = t0
-        size_mb = expected_size / (1024 * 1024)
-        print(f"[ModelScope] Downloading {rel_path} ({size_mb:.2f} MB)...", file=sys.stderr, flush=True)
-
-        with urllib.request.urlopen(dl_req, timeout=120) as r, open(part, "wb") as out:
-            while True:
-                chunk = r.read(8 * 1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                hasher.update(chunk)
-                downloaded += len(chunk)
-                now = time.perf_counter()
-                if expected_size > 10 * 1024 * 1024 and (now - last_log) >= 2.0:
-                    pct = (downloaded / expected_size * 100.0) if expected_size else 0.0
-                    mb_s = (downloaded / (1024 * 1024)) / max(now - t0, 1e-3)
-                    print(
-                        f"  {rel_path}: {downloaded / (1024 * 1024):.1f}/{size_mb:.1f} MB "
-                        f"({pct:.1f}%, {mb_s:.1f} MB/s)",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    last_log = now
-
-        if expected_size > 0 and downloaded != expected_size:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Incomplete download for {rel_path}: got {downloaded}, expected {expected_size}")
-        actual_sha = hasher.hexdigest().lower()
-        if expected_sha and actual_sha != expected_sha:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"SHA256 mismatch for {rel_path}: got {actual_sha}, expected {expected_sha}")
-        part.replace(dst)
-        print(f"[ModelScope] Verified {rel_path} ({size_mb:.2f} MB, sha256 ok)", file=sys.stderr, flush=True)
+        errors = []
+        for url in (hf_hub_url(repo, rel_path, revision=revision), _modelscope_url(repo, rel_path)):
+            try:
+                _download_verified(url, dst, size=size, sha256=sha256)
+                break
+            except (OSError, RuntimeError) as exc:
+                errors.append(f"{urllib.parse.urlsplit(url).netloc}: {exc}")
+        else:
+            raise RuntimeError(f"Could not download {dst.name} ({'; '.join(errors)})")
 
 
-def download_missing_models(hf_token: str | None = None) -> dict[str, Any]:
-    """Download missing public checkpoints and `facebook/sam-3d-body-dinov3` (ModelScope, or Hugging Face with a token)."""
+def download_missing_models(hf_token: str | None = None, *, face: bool = False) -> dict[str, Any]:
+    """Download missing public checkpoints and `facebook/sam-3d-body-dinov3` (ModelScope, or Hugging Face with a token).
+
+    With `face`, also the face networks, which nothing but face tracking needs.
+    """
     bootstrap_runtime()
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -181,7 +246,7 @@ def download_missing_models(hf_token: str | None = None) -> dict[str, Any]:
         else:
             try:
                 snapshot_download(
-                    repo_id="facebook/sam-3d-body-dinov3",
+                    repo_id=_SAM3D_REPO,
                     local_dir=str(SAM3D_DIR),
                     allow_patterns=_sam3d_repo_files(),
                     token=hf_token,
@@ -191,6 +256,10 @@ def download_missing_models(hf_token: str | None = None) -> dict[str, Any]:
                     _download_sam3d_from_modelscope(SAM3D_DIR)
                 except Exception as ms_exc:
                     sam_error = f"Hugging Face ({exc}) and ModelScope fallback ({ms_exc}) both failed."
+
+    # 3. Google's GMR and GNM
+    if face:
+        _download_face_models()
 
     status = check_models_status()
     status["sam3d_download_error"] = sam_error

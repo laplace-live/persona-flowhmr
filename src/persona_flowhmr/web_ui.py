@@ -27,8 +27,10 @@ from .motion_export import AVATAR_FORMATS, write_motion
 from .setup_models import check_models_status, download_missing_models
 from .sources import list_available_cameras
 
+_PERFECT_SYNC_VRMA = "avatar-perfect-sync.vrma"
 _DOWNLOAD_TRACKS = {
     "camera.vmd": ("camera.vmd",),
+    _PERFECT_SYNC_VRMA: (_PERFECT_SYNC_VRMA,),
     **{f"avatar.{ext}": (f"avatar.{ext}",) for ext in AVATAR_FORMATS},
     **{f"avatar-{ext}-camera.zip": ("camera.vmd", f"avatar.{ext}") for ext in AVATAR_FORMATS},
 }
@@ -36,6 +38,7 @@ _DOWNLOAD_TRACKS = {
 
 class SetupModelsRequest(BaseModel):
     hf_token: str | None = None
+    face: bool = False
 
 
 class PickVideoRequest(BaseModel):
@@ -302,6 +305,14 @@ _DASHBOARD_HTML = """<!doctype html>
         <label class="check"><input type="checkbox" id="mirror" data-cfg /> Mirror Avatar (Webcam Selfie Mode)</label>
         <label class="check"><input type="checkbox" id="follow_movement" data-cfg checked /> Follow Root Movement (XZ Travel)</label>
         <label class="check"><input type="checkbox" id="camera_tracking_enabled" data-cfg checked /> Dynamic 6-DoF Camera Tracking</label>
+        <label class="check"><input type="checkbox" id="face_enabled" data-cfg /> Face Tracking (Expressions, Blinks &amp; Gaze)</label>
+        <div id="faceSetup" style="display:none;">
+          <div class="row">
+            <span style="font-size:12px;color:var(--muted);">Face tracking needs Google's GMR and GNM files.</span>
+            <button id="faceSetupBtn" type="button" style="flex:none;" onclick="setupFace()">Download (1.9 GB)</button>
+          </div>
+          <div id="faceSetupError" role="alert" style="margin-top:6px;font-size:12px;color:var(--bad);"></div>
+        </div>
       </section>
 
       <section class="card">
@@ -317,7 +328,7 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="field"><label>Plugin API WebSocket URL</label><input type="text" id="plugin_api_url" data-cfg value="ws://127.0.0.1:25034" /></div>
         <div class="field"><label>Bearer Token (Settings → Developer)</label><input type="password" id="plugin_api_token" data-cfg placeholder="Paste token if enabled" /></div>
         <label class="check"><input type="checkbox" id="plugin_api_sync_camera" data-cfg checked /> Sync Stage Camera (`scene.patch -> vrmCamera`)</label>
-        <label class="check"><input type="checkbox" id="plugin_api_inject_params" data-cfg /> Also Inject Live2D Angles (`param.inject`)</label>
+        <label class="check"><input type="checkbox" id="plugin_api_inject_params" data-cfg /> Also Inject Live2D Angles &amp; Face (`param.inject`)</label>
         <button id="applySettings" class="primary" style="width:100%;margin-top:6px;" onclick="applyConfig()">Apply Settings</button>
       </section>
     </div>
@@ -354,7 +365,9 @@ _DASHBOARD_HTML = """<!doctype html>
           <div class="metric"><div class="k">Buffer Headroom</div><div class="v" id="m_lead">0 ms</div></div>
           <div class="metric"><div class="k">YOLOX-L / Frame</div><div class="v" id="m_yolo">0.0 ms</div></div>
           <div class="metric"><div class="k">SAM 3D / Frame</div><div class="v" id="m_sam">0.0 ms</div></div>
+          <div class="metric"><div class="k">Face / Frame</div><div class="v" id="m_face">—</div></div>
           <div class="metric"><div class="k">MMDiT / Window</div><div class="v" id="m_mmdit">0.0 ms</div></div>
+          <div class="metric"><div class="k">Face</div><div class="v" id="m_face_state">—</div></div>
           <div class="metric"><div class="k">Cam Dist / FOV</div><div class="v" id="m_cam_dist">—</div></div>
           <div class="metric"><div class="k">Cam Az / El</div><div class="v" id="m_cam_ang">—</div></div>
           <div class="metric"><div class="k">Shot Cuts / Syncs</div><div class="v" id="m_cam_cuts">0 / 0</div></div>
@@ -375,6 +388,7 @@ _DASHBOARD_HTML = """<!doctype html>
             </optgroup>
             <optgroup label="Individual tracks">
               <option value="avatar.vrma">Avatar · VRMA</option>
+              <option value="avatar-perfect-sync.vrma">Avatar · VRMA (Perfect Sync face)</option>
               <option value="avatar.fbx">Avatar · FBX</option>
               <option value="avatar.vmd">Avatar · VMD</option>
               <option value="camera.vmd">Camera · VMD</option>
@@ -616,12 +630,34 @@ _DASHBOARD_HTML = """<!doctype html>
       if (d.sam3d_download_error) alert(d.sam3d_download_error);
       await pollStatus();
     }
+    async function setupFace() {
+      const button = document.getElementById('faceSetupBtn');
+      const error = document.getElementById('faceSetupError');
+      const label = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Downloading…';
+      error.textContent = '';
+      try {
+        const r = await fetch('/api/setup-models', {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({face: true}),
+        });
+        if (!r.ok) throw new Error((await r.json()).detail || 'Could not download the files.');
+      } catch (e) {
+        error.textContent = e.message;
+      } finally {
+        button.disabled = false;
+        button.textContent = label;
+        await pollStatus();
+      }
+    }
     function renderRecording(s) {
       const take = s.recording;
       const full = Boolean(videoStart || take.full_video);
       cfgFields().forEach(el => {
         el.disabled = full || (take.active && !s.live_config_fields.includes(el.id));
       });
+      if (!s.models.face_ready && !s.config.face_enabled) document.getElementById('face_enabled').disabled = true;
+      document.getElementById('faceSetup').style.display = s.models.face_ready ? 'none' : 'block';
       if (autoRecord.checked && s.running) videoPath.disabled = true;
       document.getElementById('browseVideoBtn').disabled = videoPath.disabled || pickingVideo;
       document.getElementById('startStream').disabled = full;
@@ -650,12 +686,16 @@ _DASHBOARD_HTML = """<!doctype html>
       const ready = !full && !take.active && take.frames > 0;
       const formats = document.getElementById('exportFile');
       for (const option of formats.options) {
-        option.disabled = ready && !take.has_camera && option.value.includes('camera');
+        option.disabled = ready && ((!take.has_camera && option.value.includes('camera')) ||
+          (!take.has_face && option.value.includes('perfect-sync')));
       }
       if (formats.selectedOptions[0]?.disabled) formats.value = 'avatar.vrma';
       document.getElementById('downloadTakeBtn').disabled = !ready;
       let takeStatus = take.available ? 'Ready to record' : 'Choose a video or start a stream to record a take.';
-      if (ready) takeStatus = (take.has_camera ? 'Avatar and camera' : 'Avatar') + ' · ' + frames;
+      if (ready) {
+        const recorded = 'Avatar' + (take.has_face ? ' with face' : '') + (take.has_camera ? ' and camera' : '');
+        takeStatus = recorded + ' · ' + frames;
+      }
       if (take.active) takeStatus = 'Recording · ' + frames;
       if (take.finishing) takeStatus = 'Finishing take · ' + frames;
       if (full) takeStatus = progress;
@@ -687,6 +727,12 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById('m_lead').textContent = Math.round(t.buffer_lead_ms) + ' ms';
       document.getElementById('m_yolo').textContent = t.yolox_ms_per_frame.toFixed(1) + ' ms';
       document.getElementById('m_sam').textContent = t.sam_ms_per_frame.toFixed(1) + ' ms';
+      const faceStates = {
+        reading: 'Tracked', not_in_view: 'Not in view', too_small: 'Too small', turned_away: 'Turned away',
+      };
+      document.getElementById('m_face').textContent =
+        t.face_state === 'off' ? '—' : t.face_ms_per_frame.toFixed(1) + ' ms';
+      document.getElementById('m_face_state').textContent = faceStates[t.face_state] || '—';
       document.getElementById('m_mmdit').textContent = t.mmdit_ms_per_window.toFixed(1) + ' ms';
       const showCam = Boolean(s.config.camera_tracking_enabled) && t.camera_distance_m > 0;
       document.getElementById('m_cam_dist').textContent = showCam
@@ -821,7 +867,8 @@ def create_app(engine: StreamingMocapEngine | None = None) -> FastAPI:
             path = Path(temp.name)
         try:
             if not bundled:
-                write_motion(path, frames, camera=tracks[0] == "camera.vmd")
+                perfect_sync = tracks[0] == _PERFECT_SYNC_VRMA
+                write_motion(path, frames, camera=tracks[0] == "camera.vmd", perfect_sync=perfect_sync)
                 return _MotionDownload(path, filename=filename, media_type="application/octet-stream")
             with tempfile.TemporaryDirectory() as folder, ZipFile(path, "w", ZIP_DEFLATED, compresslevel=1) as bundle:
                 # Writing the camera first reports missing tracking before encoding the skeleton.
@@ -840,7 +887,7 @@ def create_app(engine: StreamingMocapEngine | None = None) -> FastAPI:
     @app.post("/api/setup-models")
     def api_setup_models(req: SetupModelsRequest) -> dict[str, Any]:
         try:
-            return download_missing_models(hf_token=req.hf_token)
+            return download_missing_models(hf_token=req.hf_token, face=req.face)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

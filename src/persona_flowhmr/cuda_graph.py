@@ -13,10 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from torch.nn.attention import SDPBackend
 
 logger = logging.getLogger(__name__)
 
 StageFn = Callable[..., "torch.Tensor | tuple[torch.Tensor, ...]"]
+
+# cuDNN's attention takes 60% of the time of PyTorch's default pick; the others cover GPUs it does not support.
+ATTENTION_KERNELS = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 def compiled(fn: Callable[..., Any]) -> Callable[..., Any]:

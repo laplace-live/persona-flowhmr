@@ -84,6 +84,13 @@ SAM3D_CFG_PATH = SAM3D_DIR / "model_config.yaml"
 SAM3D_MHR_PATH = SAM3D_DIR / "assets" / "mhr_model.pt"
 # Every file the vendored `load_sam_3d_body` needs (it reads `model_config.yaml` next to the checkpoint).
 SAM3D_FILES = (SAM3D_CKPT_PATH, SAM3D_CFG_PATH, SAM3D_MHR_PATH)
+GNM_DIR = MODELS_DIR / "gnm"
+GMR_PATH = GNM_DIR / "gmr_head.tflite"
+GNM_TO_OPENXR_PATH = GNM_DIR / "gnm_head_to_openxr.tflite"
+GNM_HEAD_PATH = GNM_DIR / "gnm_head.npz"
+GNM_OPENXR_HEAD_PATH = GNM_DIR / "gnm_openxr_head.npz"
+# The optional face networks.
+FACE_FILES = (GMR_PATH, GNM_TO_OPENXR_PATH, GNM_HEAD_PATH, GNM_OPENXR_HEAD_PATH)
 
 _BOOTSTRAPPED = False
 
@@ -91,6 +98,11 @@ _BOOTSTRAPPED = False
 def is_sam3d_available() -> bool:
     """Whether the `facebook/sam-3d-body-dinov3` checkpoint, config, and MHR model are all installed."""
     return all(p.is_file() for p in SAM3D_FILES)
+
+
+def is_face_available() -> bool:
+    """Whether Google's face networks are all installed."""
+    return all(p.is_file() for p in FACE_FILES)
 
 
 def bootstrap_runtime() -> None:

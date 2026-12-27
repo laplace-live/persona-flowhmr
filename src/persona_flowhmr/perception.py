@@ -26,6 +26,9 @@ from .paths import (
 )
 from .sam_lite import CROP_SIZE, SamLite
 
+# Detections in a row without a person after which the last known box no longer counts as one.
+_LOST_AFTER = 3
+
 
 class Sam3DCheckpointMissingError(FileNotFoundError):
     """Raised when gated `facebook/sam-3d-body-dinov3` weights have not been downloaded yet."""
@@ -199,9 +202,13 @@ class BatchedYoloxTracker:
         *,
         reset_flags: Sequence[bool] | None = None,
     ) -> np.ndarray:
-        """Run batched YOLOX-L + ByteTrack over `N` RGB frames -> `(N, 4)`."""
+        """Run batched YOLOX-L + ByteTrack over `N` RGB frames -> `(N, 4)`.
+
+        Without a person in sight, the boxes stay where one was last. `lost` then tells which frames that goes for.
+        """
         n = len(rgb_frames)
         if n == 0:
+            self.lost = np.zeros(0, dtype=bool)
             return np.zeros((0, 4), dtype=np.float32)
 
         h, w = rgb_frames[0].shape[:2]
@@ -220,11 +227,13 @@ class BatchedYoloxTracker:
             dets.extend(self._run_detector(torch.from_numpy(canvas)))
 
         full_box = np.array([0.0, 0.0, float(w), float(h)], dtype=np.float32)
-        key_boxes = []
+        key_boxes, key_lost = [], []
         for idx, det in zip(det_indices, dets):
             if reset_flags is not None and reset_flags[idx]:
                 self.reset_tracker()
             key_boxes.append(self._step_single_frame(det, ratio, w, h, full_box))
+            key_lost.append(self._smoothed_bbox is None or self._missed_frames > _LOST_AFTER)
+        self.lost = np.array(key_lost)[np.searchsorted(det_indices, np.arange(n), side="right") - 1]
         return _fill_between(np.stack(key_boxes), det_indices, n)
 
     def _select_person(self, det: torch.Tensor, ratio: float, width: int, height: int) -> np.ndarray | None:
@@ -408,7 +417,10 @@ class Sam3DStreamExtractor:
         bboxes_xyxy: np.ndarray,
         cameras_k: np.ndarray,
     ) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
-        """Extract `(tokens_n_3072, sam_cam_t_n_3, sam_j3d_n_14_3)` with static batch shapes."""
+        """Extract `(tokens_n_3072, sam_cam_t_n_3, sam_j3d_n_14_3)` with static batch shapes.
+
+        `head_points` then has the nose, the eyes and the ears of these frames, `(N, 5, 3)` in camera metres.
+        """
         if not rgb_frames:
             return _empty_tokens(), np.empty((0, 3), dtype=np.float32), np.empty((0, 14, 3), dtype=np.float32)
         n, size = len(rgb_frames), self.chunk_size
@@ -419,8 +431,9 @@ class Sam3DStreamExtractor:
             chunk = self._extract([rgb_frames[i] for i in rows], bboxes_xyxy[rows], cameras_k[rows])
             pieces.append([part[: n - start] for part in chunk])
         tokens, cam_t, keypoints = zip(*pieces)
-        cam_t = np.concatenate(cam_t)
-        return torch.cat(tokens), cam_t, extract_mhr_body14_cam(np.concatenate(keypoints), cam_t)
+        cam_t, keypoints = np.concatenate(cam_t), np.concatenate(keypoints)
+        self.head_points = keypoints[:, :5] + cam_t[:, None]
+        return torch.cat(tokens), cam_t, extract_mhr_body14_cam(keypoints, cam_t)
 
     def extract_chunk(
         self,

@@ -15,7 +15,13 @@ import numpy as np
 import pytest
 
 from persona_flowhmr import vmc_sender
-from persona_flowhmr.retarget import SMPLH_TO_UNITY_BONES, CanonicalPoseFrame, pose_to_vmc_bones
+from persona_flowhmr.face import ARKIT_SHAPES
+from persona_flowhmr.retarget import (
+    SMPLH_TO_UNITY_BONES,
+    CanonicalPoseFrame,
+    pose_to_vmc_bones,
+    pose_to_vmc_expressions,
+)
 from persona_flowhmr.vmc_sender import encode_vmc_bundle
 
 
@@ -79,6 +85,32 @@ def test_osc_bundle_binary_layout() -> None:
     assert tuple(seen_names) == SMPLH_TO_UNITY_BONES
     # Hips X negated in VMC Unity space (-0.25) so Persona's `unityVec3ToThree` recovers +0.25.
     assert np.allclose(msgs[1][1][1:4], [-0.25, 0.92, -0.15], atol=1e-6)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_osc_bundle_carries_a_whole_face_and_its_release(mirror: bool) -> None:
+    face = np.zeros(52, dtype=np.float32)
+    face[ARKIT_SHAPES.index("eyeBlinkLeft")], face[ARKIT_SHAPES.index("jawOpen")] = 1.0, 0.25
+    quats = np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (52, 1))
+    pose = CanonicalPoseFrame(0.0, 0.0, 0, quats, np.zeros(3, dtype=np.float32), face=face)
+    bones, expressions = pose_to_vmc_bones(pose, mirror=mirror), pose_to_vmc_expressions(pose, mirror=mirror)
+    camera = ("Camera", (0.0, 1.0, 3.0), (0.0, 0.0, 0.0, 1.0), 40.0)
+    packet = encode_vmc_bundle(bones, camera=camera, expressions=expressions)
+    assert len(packet) < 9216  # macOS doesn't send larger datagrams.
+
+    messages = _decode_osc_bundle_py(packet)
+    assert [args[0] for address, args in messages if address == "/VMC/Ext/Bone/Pos"][52:] == ["LeftEye", "RightEye"]
+    assert [address for address, _ in messages[-55:]] == [
+        "/VMC/Ext/Cam", *["/VMC/Ext/Blend/Val"] * 52, "/VMC/Ext/Blend/Apply", "/VMC/Ext/OK",
+    ]
+    weights = dict(args for _, args in messages[-54:-2])
+    assert tuple(weights) == ARKIT_SHAPES
+    shut = "eyeBlinkRight" if mirror else "eyeBlinkLeft"
+    assert {name: weight for name, weight in weights.items() if weight} == {shut: 1.0, "jawOpen": 0.25}
+    assert messages[-1][1] == [1, 3, 1]
+
+    released = _decode_osc_bundle_py(encode_vmc_bundle(bones, expressions=expressions, release_face=True))
+    assert released[-1] == ("/VMC/Ext/OK", [0, 3, 1])
 
 
 def test_vmc_sender_caches_host_lookups_but_re_resolves_periodically(monkeypatch: pytest.MonkeyPatch) -> None:

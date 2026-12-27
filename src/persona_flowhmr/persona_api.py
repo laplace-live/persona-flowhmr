@@ -5,7 +5,8 @@ Matches the exact wire protocol in `@laplace.live/persona-sdk` (`wire/envelope.t
   - Handshake: `Authorization: Bearer <token>` + server `{"kind": "hello", "protocol": ..., "app": ...}`
   - `session.identify` (`{name, version, developer}`)
   - VMC receiver setup: `settings.get`, `tracking.addSource` / `tracking.updateSource`, `pose.setEnabled`,
-    `scene.get` + `instance.setTrackingSources` (`{instanceId, poseSourceId}`)
+    `tracking.setEnabled` (for a face), `scene.get` + `instance.setTrackingSources`
+    (`{instanceId, poseSourceId, faceSourceId}`)
   - Live2D parameter & input leases: `param.inject` (`{entries: [{type, id, value}]}`)
   - Stage verification: `tracking.status` & `stage.capture` (`{dataUrl, width, height}`)
 """
@@ -83,6 +84,15 @@ class PersonaPluginClient:
     @property
     def is_connected(self) -> bool:
         return self._connected.is_set()
+
+    @property
+    def _capabilities(self) -> set[str]:
+        return set((self.server_hello or {}).get("app", {}).get("capabilities", []))
+
+    @property
+    def shows_vmc_faces(self) -> bool:
+        """Whether this version of Persona can give an avatar the face of a `vmc` source."""
+        return "tracking-vmc-face" in self._capabilities
 
     def start(self, timeout_s: float = 5.0) -> bool:
         if self._thread is not None and self._thread.is_alive():
@@ -247,8 +257,12 @@ class PersonaPluginClient:
         *,
         bind_primary_avatar: bool = True,
         follow_movement: bool = True,
+        face: bool = False,
     ) -> dict[str, Any]:
-        """Ensure Persona has an enabled `vmc` tracking source on `vmc_port` and bind any VRM avatar."""
+        """Ensure Persona has an enabled `vmc` tracking source on `vmc_port` and bind any VRM avatar.
+
+        With `face`, the avatar takes its face from there too, as far as Persona `shows_vmc_faces`.
+        """
         settings_res = self.call("settings.get")
         settings = settings_res.get("settings", {}) if isinstance(settings_res, dict) else {}
         sources = settings.get("tracking", {}).get("sources", [])
@@ -271,6 +285,9 @@ class PersonaPluginClient:
 
         # Enable network body master switch (`pose.setEnabled`).
         self.call("pose.setEnabled", {"enabled": True})
+        face = face and self.shows_vmc_faces
+        if face:
+            self.call("tracking.setEnabled", {"enabled": True})
 
         bound_instance_id: str | None = None
         if bind_primary_avatar:
@@ -291,12 +308,13 @@ class PersonaPluginClient:
             if vrm_inst is not None:
                 bound_instance_id = str(vrm_inst["instanceId"])
                 self.bound_vrm_instance_id = bound_instance_id
-                caps = set((self.server_hello or {}).get("app", {}).get("capabilities", []))
                 bind_req: dict[str, Any] = {
                     "instanceId": bound_instance_id,
                     "poseSourceId": source_id,
                 }
-                if "pose-movement-options" in caps:
+                if face:
+                    bind_req["faceSourceId"] = source_id
+                if "pose-movement-options" in self._capabilities:
                     bind_req["poseFollowMovement"] = bool(follow_movement)
                 self.call("instance.setTrackingSources", bind_req)
                 try:
