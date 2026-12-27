@@ -108,6 +108,13 @@ def test_mmdit_lite_refuses_networks_it_would_get_wrong() -> None:
         MmditLite(_small_mmdit(), pred_type="noise", step_counts=[2], dtype=torch.float32)
 
 
+def test_mmdit_lite_names_the_step_counts_it_can_solve_in() -> None:
+    lite = MmditLite(_small_mmdit(), pred_type="x1", step_counts=[5, 2], dtype=torch.float32)
+    assert [len(lite.schedule(steps).times) for steps in (2, 5)] == [3, 6]
+    with pytest.raises(ValueError, match=r"3 Euler steps .* only with \[2, 5\]"):
+        lite.schedule(3)
+
+
 @torch.no_grad()
 def test_sam_backbone_matches_the_vendored_encoder() -> None:
     from dinov3.models.vision_transformer import DinoVisionTransformer

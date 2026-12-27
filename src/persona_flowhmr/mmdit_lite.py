@@ -110,7 +110,9 @@ class MmditLite(nn.Module):
 
     def schedule(self, num_steps: int) -> EulerSchedule:
         """The Euler steps for one of the `step_counts`, on the network's device."""
-        steps = self._schedules[num_steps]
+        steps = self._schedules.get(num_steps)
+        if steps is None:
+            raise ValueError(f"No solve with {num_steps} Euler steps was prepared, only with {sorted(self._schedules)}")
         return EulerSchedule(
             times=steps.times,
             refiner_time=steps.refiner_time.to(self._device),

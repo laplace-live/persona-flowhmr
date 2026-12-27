@@ -40,10 +40,10 @@ Standalone external single-camera mocap app for **LAPLACE Persona**, running buf
 | RAM | 16 GB | 32 GB |
 | Free disk space | 20 GB | 20 GB on an SSD |
 | OS | Windows 10 | Windows 11 (tested) |
-| NVIDIA driver | [572.61](https://docs.nvidia.com/cuda/archive/12.8.2/index.html) | Latest |
+| NVIDIA driver | [572.61](https://www.nvidia.com/en-us/drivers/) | Latest |
 
 - The minimum runs `low` and `ultra_low`, as long as LAPLACE Persona takes no more than about 20% of the GPU (see the [chart](#settings-chart)). The recommended GPUs run every preset next to Persona on a 4K display at 120 Hz.
-- Only NVIDIA GPUs work, because the networks need CUDA. A laptop GPU is slower than the desktop card of the same name.
+- Live tracking needs an NVIDIA GPU: other GPUs can't run the networks, and a CPU is far too slow. A laptop GPU is slower than the desktop card of the same name.
 - Tracking takes 4–5 GB of GPU memory and about 2 CPU cores. Persona takes about 2 GB of GPU memory on top.
 
 ### Settings Chart

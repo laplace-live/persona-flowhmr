@@ -330,6 +330,7 @@ class Sam3DStreamExtractor:
         body_decoder_layers: int,
         hand_decoder_layers: int,
     ) -> None:
+        """Both decoders take two or more layers, because they read the pose back between layers."""
         settings = (chunk_size, hand_mode, body_decoder_layers, hand_decoder_layers, self._use_compile)
         if settings == getattr(self, "_settings", None):
             return

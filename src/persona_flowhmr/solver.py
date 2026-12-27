@@ -137,13 +137,15 @@ class FlowHMRWindowSolver:
         ode_steps: int | None = None,
         camera_r_w_9: np.ndarray | torch.Tensor | None = None,
     ) -> np.ndarray:
-        """Solve a `(W, 3072)` conditioning window into `(W, 491)` float32 normalized motion latents."""
+        """Solve a `(W, 3072)` conditioning window into `(W, 491)` float32 normalized motion latents.
+
+        `ode_steps` is the step count of a preset, or None for the FlowHMR config's own. Only these are prepared,
+        because the weights that others would need are dropped after loading.
+        """
         w_len = int(sam_tokens_w_3072.shape[0])
         if len(frame_indices) != w_len:
             raise ValueError(f"frame_indices length {len(frame_indices)} != window {w_len}")
         steps = int(ode_steps or self.default_steps)
-        if steps < 1:
-            raise ValueError(f"ode_steps must be >= 1, got {steps}")
 
         t_start = time.perf_counter()
         if camera_r_w_9 is None:
